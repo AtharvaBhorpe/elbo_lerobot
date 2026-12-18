@@ -1,0 +1,284 @@
+"""The Foxglove side of the workspace: the live twin plus buttons for every stage of the pipeline.
+
+While no stage runs, both arms are shown as you move them by hand and nothing is written to a motor.
+A button in the Foxglove layout calls a service here, which runs the same pixi task you would type:
+
+  /pipeline/teleoperate  /pipeline/record  /pipeline/replay  /pipeline/train  /pipeline/rollout
+  /pipeline/next_episode  /pipeline/redo_episode  /pipeline/stop
+
+The stage's output goes to /pipeline/log, its state to /pipeline/status, training numbers to /train/metrics.
+
+Usage: pixi run ui
+"""
+
+import json
+import os
+import pty
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from multiprocessing.connection import Listener
+from pathlib import Path
+
+import cv2
+import foxglove
+import numpy as np
+import pandas as pd
+from foxglove.channels import LogChannel
+from foxglove.messages import Log, LogLevel, Timestamp
+from foxglove.websocket import Capability, Service
+
+from lerobot_robot_elbo import elbo_bus
+from lerobot_robot_elbo.twin import RELAY_SOCKET, Twin, follower_record_path, load_record, ticks_to_radians
+
+# stage: does it use the arms. A stage's request fields and their defaults are its pixi task's arguments.
+STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "rollout": True}
+TASKS = tomllib.loads(Path("pixi.toml").read_text())["tasks"]
+RECORD_KEYS = {"next_episode": b"n", "redo_episode": b"r"}  # LeRobot reads these from the stage's terminal
+ARMS = {
+    "follower": (os.environ["ELBO_FOLLOWER_PORT"], follower_record_path()),
+    "leader": (os.environ["ELBO_LEADER_PORT"], Path("calibration/elbo_tool/leader.json")),
+}
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+METRIC = re.compile(r"(?<!\S)(\w+):([0-9.e+-]+)([KMB]?)(?=\s|$)")
+
+
+def arguments(stage: str, request: dict) -> dict:
+    """The pixi task's arguments by name, in the task's order: its defaults, the request, and what the UI decides."""
+    values = {item["arg"]: item.get("default") for item in TASKS[stage].get("args", [])}
+    decided = {"resume", "display"} & set(values)
+    if unknown := set(request) - (set(values) - decided):  # a typo is refused, not silently dropped
+        raise ValueError(f"{stage} takes {sorted(set(values) - decided) or 'no fields'}, not {sorted(unknown)}")
+    values.update(request)
+    if missing := [name for name, value in values.items() if value is None]:
+        raise ValueError(f"{stage} needs {missing}")
+    if "resume" in values:  # a dataset that exists is continued; LeRobot refuses to overwrite one
+        values["resume"] = Path("datasets", str(values["name"])).is_dir()
+    if "display" in values:
+        values["display"] = False  # no Rerun window: Foxglove is the viewer
+    return values
+
+
+def command(stage: str, values: dict) -> list[str]:
+    return ["pixi", "run", stage, *(str(value).lower() if isinstance(value, bool) else str(value) for value in values.values())]
+
+
+def metrics(line: str) -> dict | None:
+    """The numbers of a lerobot-train progress line, e.g. `step:2K smpl:16K ... loss:0.412 lr:1.0e-05`."""
+    if "loss:" not in line:
+        return None
+    scale = {"": 1, "K": 1e3, "M": 1e6, "B": 1e9}
+    return {name: float(number) * scale[unit] for name, number, unit in METRIC.findall(line)}
+
+
+class Pipeline:
+    def __init__(self):
+        services = [Service(f"/pipeline/{name}", schema=foxglove.ServiceSchema(f"/pipeline/{name}"), handler=handler)
+                    for name, handler in self.handlers().items()]
+        self.twin = Twin(capabilities=[Capability.Services], supported_encodings=["json"], services=services)
+        self.log = LogChannel("/pipeline/log")
+        self.twin.image("wrist_recorded", np.zeros((1, 1, 3), np.uint8))  # the topic exists before the first replay
+        self.status = foxglove.Channel("/pipeline/status")
+        self.train_metrics = foxglove.Channel("/train/metrics")
+        self.requests: queue.Queue = queue.Queue()
+        self.stage, self.pid, self.terminal, self.started, self.last_line = None, None, None, time.time(), ""
+        self.stopping = False
+        self.buses, self.camera = {}, None
+        threading.Thread(target=self.relay, daemon=True).start()
+
+    # --- services: called on the server's thread, so they only check and queue ---
+
+    def handlers(self) -> dict:
+        def reply(text: str) -> bytes:
+            return json.dumps({"message": text}).encode()
+
+        def start(stage):
+            def handler(request) -> bytes:
+                if self.stage:
+                    raise RuntimeError(f"{self.stage} is running. Press Stop first.")
+                values = arguments(stage, json.loads(request.payload or b"{}"))
+                self.requests.put((stage, values))
+                return reply(" ".join(command(stage, values)))
+            return handler
+
+        def key(name):
+            def handler(request) -> bytes:
+                if self.stage != "record":
+                    raise RuntimeError("Only while recording.")
+                os.write(self.terminal, RECORD_KEYS[name])
+                return reply(name)
+            return handler
+
+        def stop(request) -> bytes:
+            if not self.stage:
+                raise RuntimeError("Nothing is running.")
+            if self.stage == "record" and not self.stopping:  # "q" lets LeRobot save the episode and finish the dataset
+                self.stopping = True
+                os.write(self.terminal, b"q")
+                return reply("Finishing the recording. Press Stop again to interrupt it.")
+            os.killpg(self.pid, signal.SIGINT)  # the same as Ctrl-C in a terminal
+            return reply(f"Interrupted {self.stage}")
+
+        return {**{stage: start(stage) for stage in STAGES}, **{name: key(name) for name in RECORD_KEYS}, "stop": stop}
+
+    # --- a stage: one pixi task in its own terminal ---
+
+    def run(self, stage: str, values: dict) -> None:
+        argv = command(stage, values)
+        if STAGES[stage]:
+            self.close_arms()  # the stage needs both ports and the camera
+        self.say(f"$ {' '.join(argv)}")
+        self.replaying = (values.get("name"), values.get("episode"))  # for play_recorded
+        self.pid, self.terminal = pty.fork()
+        if self.pid == 0:
+            os.execvp(argv[0], argv)
+        self.started, self.stopping, self.stage = time.time(), False, stage
+        threading.Thread(target=self.read_output, args=(stage,), daemon=True).start()
+
+    def read_output(self, stage: str) -> None:
+        pending = b""
+        while True:
+            try:
+                data = os.read(self.terminal, 65536)
+            except OSError:  # the stage closed its terminal
+                data = b""
+            *lines, pending = (pending + data).replace(b"\r", b"\n").split(b"\n")
+            for line in lines if data else [pending]:
+                if text := ANSI.sub("", line.decode(errors="replace")).strip():
+                    self.say(text)
+                    if stage == "train" and (numbers := metrics(text)):
+                        self.train_metrics.log(numbers)
+            if not data:
+                break
+        _, code = os.waitpid(self.pid, 0)
+        os.close(self.terminal)
+        self.say(f"{stage} ended" + (f" with exit code {os.waitstatus_to_exitcode(code)}" if code else ""),
+                 LogLevel.Error if code else LogLevel.Info)
+        self.stage = None  # the main loop takes the arms back
+
+    def say(self, text: str, level=LogLevel.Info) -> None:
+        self.last_line = text
+        self.log.log(Log(timestamp=Timestamp.from_epoch_secs(time.time()), level=level, message=text, name=self.stage or "ui"))
+
+    def relay(self) -> None:
+        """A stage that uses the follower sends its poses and camera images here (see Relay in twin.py)."""
+        Path(RELAY_SOCKET).unlink(missing_ok=True)
+        with Listener(RELAY_SOCKET) as listener:
+            while True:
+                with listener.accept() as connection:
+                    if self.stage == "replay":  # the follower is connected: the episode starts now
+                        self.replay_started = time.time()
+                        threading.Thread(target=self.play_recorded, args=self.replaying, daemon=True).start()
+                    try:
+                        while True:
+                            method, *args = connection.recv()
+                            getattr(self.twin, method)(*args)
+                    except (EOFError, OSError):
+                        pass
+
+    def play_recorded(self, name: str, episode: str) -> None:
+        """During a replay, show the episode's recorded video on /camera/<camera>_recorded, beside the live camera."""
+        root = Path("datasets", name)
+        info = json.loads((root / "meta/info.json").read_text())
+        row = pd.concat(pd.read_parquet(file) for file in sorted(root.glob("meta/episodes/*/*.parquet")))
+        row = row[row.episode_index == int(episode)].iloc[0]
+        players = {}
+        for key, feature in info["features"].items():
+            if feature["dtype"] == "video":
+                video = root / info["video_path"].format(video_key=key, chunk_index=row[f"videos/{key}/chunk_index"],
+                                                         file_index=row[f"videos/{key}/file_index"])
+                start, end = row[f"videos/{key}/from_timestamp"], row[f"videos/{key}/to_timestamp"]
+                # ffmpeg, because OpenCV here cannot decode the datasets' AV1 video
+                players[key] = (feature["shape"], subprocess.Popen(
+                    ["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(end - start), "-i", str(video),
+                     "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE))
+        try:
+            for frame in range(int(row.length)):
+                for key, ((height, width, _), player) in players.items():
+                    data = player.stdout.read(height * width * 3)
+                    if self.stage != "replay" or len(data) < height * width * 3:
+                        return
+                    self.twin.image(f"{key.split('.')[-1]}_recorded", np.frombuffer(data, np.uint8).reshape(height, width, 3))
+                time.sleep(max(0, self.replay_started + (frame + 1) / info["fps"] - time.time()))
+        finally:
+            for _, player in players.values():
+                player.kill()
+
+    # --- the arms by hand, whenever no stage holds them ---
+
+    def open_arms(self) -> None:
+        for arm, (port, record) in ARMS.items():
+            if record.is_file():
+                bus = elbo_bus(port, {})
+                bus.connect(handshake=False)
+                self.buses[arm] = (bus, load_record(record))
+        self.camera = cv2.VideoCapture(os.environ["ELBO_WRIST_CAM"])
+
+    def close_arms(self) -> None:
+        for bus, _ in self.buses.values():
+            bus.disconnect(disable_torque=False)
+        if self.camera:
+            self.camera.release()
+        self.buses, self.camera = {}, None
+
+    def show_arms(self) -> None:
+        if not self.camera:
+            self.open_arms()
+        for arm, (bus, record) in self.buses.items():
+            self.twin.pose(arm, ticks_to_radians(bus.sync_read("Present_Position", normalize=False, num_retry=2), record))
+        ok, frame = self.camera.read()  # paces the loop at the camera's 30 fps
+        if ok:
+            self.twin.image("wrist", cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        else:
+            time.sleep(1 / 30)
+
+    def publish_status(self) -> None:
+        datasets = {}
+        for info in Path("datasets").glob("*/meta/info.json"):
+            datasets[info.parts[1]] = json.loads(info.read_text()).get("total_episodes")
+        self.status.log({
+            "stage": self.stage or "idle",
+            "seconds": round(time.time() - self.started) if self.stage else 0,
+            "last_line": self.last_line,
+            "datasets": datasets,  # name: episodes
+            "trained": sorted(path.parts[2] for path in Path("outputs/train").glob("*/checkpoints/last")),
+        })
+
+    def loop(self) -> None:
+        print("Open Foxglove with `pixi run foxglove` (ws://127.0.0.1:8765). Ctrl-C to stop.")
+        published = 0.0
+        try:
+            while True:
+                if not self.stage and not self.requests.empty():
+                    self.run(*self.requests.get())
+                if self.stage and STAGES[self.stage]:
+                    time.sleep(0.05)  # the stage has the arms and shows them through the relay
+                else:
+                    try:
+                        self.show_arms()
+                    except Exception as error:  # e.g. a port still held for a moment after a stage
+                        self.close_arms()
+                        self.last_line = f"Arms not readable: {error}"
+                        time.sleep(1)
+                if time.time() - published > 0.5:
+                    published = time.time()
+                    self.publish_status()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if self.stage:
+                os.killpg(self.pid, signal.SIGINT)
+                time.sleep(2)  # let the stage switch the follower's torque off
+            self.close_arms()
+            self.twin.stop()
+
+
+if __name__ == "__main__":
+    if not any(record.is_file() for _, record in ARMS.values()):
+        sys.exit("Neither arm is calibrated. Run `pixi run calibrate-follower` first.")
+    Pipeline().loop()

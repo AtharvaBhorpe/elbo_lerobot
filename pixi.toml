@@ -1,0 +1,177 @@
+[workspace]
+name = "elbo_lerobot"
+description = "LeRobot workspace for the Elbo 6-axis leader and follower: calibrate, teleoperate, record, train, roll out"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = "3.12.*"
+ffmpeg = ">=7,<9"  # TorchCodec video decoding for recorded datasets
+pytest = ">=8,<9"
+
+[pypi-dependencies]
+# The same LeRobot version and extras as so_arm_lerobot, so both workspaces share downloaded packages.
+lerobot = { version = "==0.7.0", extras = ["feetech", "core_scripts", "training", "diffusion", "smolvla"] }
+lerobot_robot_elbo = { path = "plugin", editable = true }  # the elbo_follower and elbo_leader types
+foxglove-sdk = ">=0.25,<1"  # live 3D twin of both arms in the Foxglove app
+
+# The devices of your machine (the two controller boards, the wrist camera, the Foxglove layout) are set in
+# `local.env`, which Git does not track: copy `local.env.example`. scripts/local_env.sh loads it.
+[activation]
+scripts = ["scripts/local_env.sh"]
+
+# Everything else that names another folder is set once here.
+[activation.env]
+ELBO_ROS_WS = "$HOME/Projects/elbo"  # the Elbo ROS workspace: it owns the calibrator and the follower's calibration
+ELBO_TWIN = "1"  # the follower shows itself in the Foxglove app (through `pixi run ui` when that runs); "0" turns that off
+
+[tasks.test]
+cmd = "pytest tests -q"
+description = "Check the calibration maths and that LeRobot finds the Elbo classes (no arm needed)"
+
+[tasks.find-port]
+cmd = "lerobot-find-port"
+description = "Identify which serial port belongs to an arm (unplug when prompted)"
+
+[tasks.check-arm]
+args = [{ arg = "arm", default = "follower" }]
+cmd = "python scripts/check_arm.py {{ arm }}"
+description = "Ping motors 1-7 and print their positions; read-only (arg: follower, leader or a port)"
+
+# Both arms are calibrated by the Elbo ROS workspace's calibrator: each joint is moved by hand to both
+# stops. It rewrites the motors' stored zero and limits and asks before it does.
+[tasks.calibrate-follower]
+cmd = "pixi run --manifest-path $ELBO_ROS_WS/pixi.toml calibrate --port $ELBO_FOLLOWER_PORT --robot-id elbo --calibration-dir $ELBO_ROS_WS/config/hardware"
+description = "Calibrate the follower; the result is stored in the Elbo ROS workspace and shared with ROS and MoveIt"
+
+[tasks.calibrate-leader]
+cmd = """pixi run --manifest-path $ELBO_ROS_WS/pixi.toml calibrate --port $ELBO_LEADER_PORT --robot-id leader --calibration-dir $PIXI_PROJECT_ROOT/calibration/elbo_tool \
+  && python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT calibration/elbo_tool/leader.json $ELBO_ROS_WS/config/hardware/elbo.json calibration/leader.json"""
+description = "Calibrate the leader, then align it to the follower (calibrate the follower first)"
+
+[tasks.align-leader]
+cmd = "python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT calibration/elbo_tool/leader.json $ELBO_ROS_WS/config/hardware/elbo.json calibration/leader.json"
+description = "Re-align the leader after the follower was calibrated again (stop teleoperate first)"
+
+# The follower's LeRobot calibration is copied fresh from the Elbo ROS workspace on each run.
+[tasks._follower-calibration]
+cmd = "python scripts/elbo_calibration.py follower $ELBO_ROS_WS/config/hardware/elbo.json .calibration/follower.json"
+
+# The wrist camera drops to ~15 fps under auto exposure unless dynamic frame rate is off; the setting
+# resets on replug. v4l2-ctl comes from the system (v4l-utils).
+[tasks._camera-setup]
+cmd = "v4l2-ctl -d $ELBO_WRIST_CAM --set-ctrl=exposure_dynamic_framerate=0"
+
+[tasks.foxglove]
+cmd = "foxglove-studio 'foxglove://open?ds=foxglove-websocket&ds.url=ws://127.0.0.1:8765/&layoutId='$ELBO_FOXGLOVE_LAYOUT"
+description = "Open the Foxglove desktop app on the live twin with the Elbo layout (run it while `ui` or a task runs)"
+
+[tasks.ui]
+cmd = "python scripts/ui.py"
+description = "Serve the Foxglove layout: the live twin of both arms, and buttons that run teleoperate, record, replay, train and rollout"
+
+[tasks.teleoperate]
+depends-on = ["_follower-calibration", "_camera-setup"]
+cmd = """lerobot-teleoperate \
+  --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
+  "--robot.cameras=$ELBO_CAMERAS" \
+  --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=calibration"""
+description = "Leader drives follower. Put both arms in the same pose first: the follower moves to the leader at once"
+
+[tasks.teleoperate-cameras]
+depends-on = ["_follower-calibration", "_camera-setup"]
+cmd = """lerobot-teleoperate \
+  --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
+  "--robot.cameras=$ELBO_CAMERAS" \
+  --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=calibration \
+  --display_data=true"""
+description = "Teleoperate with the camera, also shown in the Rerun viewer"
+
+# Datasets stay local under datasets/<name> (not pushed to the Hub). Keys while recording:
+# right arrow / n = next, left arrow / r = re-record, Esc / q = stop.
+# resume=true appends `episodes` more episodes to an existing dataset; resume=false refuses to overwrite one.
+[tasks.record]
+args = [
+  { arg = "task", default = "Pick up the cube and place it in the bin" },
+  { arg = "name", default = "elbo_test" },
+  { arg = "episodes", default = "5" },
+  { arg = "resume", default = "false" },
+  { arg = "display", default = "true" },  # the Rerun window; the Foxglove buttons turn it off
+]
+depends-on = ["_follower-calibration", "_camera-setup"]
+cmd = """lerobot-record \
+  --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
+  "--robot.cameras=$ELBO_CAMERAS" \
+  --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=calibration \
+  --display_data={{ display }} \
+  --dataset.repo_id=local/{{ name }} --dataset.root=datasets/{{ name }} \
+  --dataset.single_task='{{ task }}' --dataset.num_episodes={{ episodes }} --resume={{ resume }} \
+  --dataset.episode_time_s=30 --dataset.reset_time_s=15 \
+  --dataset.push_to_hub=false --dataset.streaming_encoding=true"""
+description = "Record teleop episodes with the camera into datasets/<name> (args: task, name, episodes, resume)"
+
+[tasks.replay]
+args = [{ arg = "name", default = "elbo_test" }, { arg = "episode", default = "0" }]
+depends-on = ["_follower-calibration", "_camera-setup"]
+cmd = """lerobot-replay \
+  --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
+  "--robot.cameras=$ELBO_CAMERAS" \
+  --dataset.repo_id=local/{{ name }} --dataset.root=datasets/{{ name }} --dataset.episode={{ episode }}"""
+description = "Replay one recorded episode on the follower"
+
+# One task per policy type; checkpoints land in outputs/train/<policy>_<name>. Batch sizes are the ones
+# that fit the RTX 5060 (8 GB) in so_arm_lerobot: act 8 (~4h for 50k steps), diffusion 8 at 240x320, smolvla 16.
+# ACT ignores the task text, so each task gets its own dataset and its own policy.
+# SmolVLA expects cameras named camera1..3, hence the rename map (wrist -> camera1). Extend it when a camera is added.
+[tasks.train]
+args = [{ arg = "name" }, { arg = "policy", default = "act" }, { arg = "steps", default = "" }]
+cmd = """lerobot-train \
+  --dataset.repo_id=local/{{ name }} --dataset.root=datasets/{{ name }} \
+{% if policy == 'smolvla' %}\
+  --policy.path=lerobot/smolvla_base \
+  --rename_map='{"observation.images.wrist": "observation.images.camera1"}' \
+  --steps={{ steps or 20000 }} --batch_size=16 --save_freq=5000 \
+{% elif policy == 'diffusion' %}\
+  --policy.type=diffusion '--policy.resize_shape=[240,320]' --policy.crop_ratio=0.95 \
+  --steps={{ steps or 100000 }} --batch_size=8 --save_freq=20000 \
+{% else %}\
+  --policy.type=act \
+  --steps={{ steps or 50000 }} --batch_size=8 --save_freq=10000 \
+{% endif %}\
+  --policy.device=cuda --policy.push_to_hub=false \
+  --output_dir=outputs/train/{{ policy }}_{{ name }} --job_name={{ policy }}_{{ name }} \
+  --trackio.enable=true --trackio.project=elbo_lerobot"""
+description = "Train a policy on datasets/<name> (args: name, policy=act|diffusion|smolvla, steps)"
+
+[tasks.train-resume]
+args = [{ arg = "name" }, { arg = "policy", default = "act" }]
+cmd = "lerobot-train --config_path=outputs/train/{{ policy }}_{{ name }}/checkpoints/last/pretrained_model/train_config.json --resume=true"
+description = "Continue an interrupted training run from its last checkpoint (args: name, policy)"
+
+[tasks.train-dashboard]
+cmd = "trackio show --project elbo_lerobot"
+description = "Open the Trackio dashboard with training curves"
+
+# SmolVLA reads the task text: pass the instruction the dataset was recorded with.
+# Diffusion samples with DDIM in 10 steps instead of the 100 it was trained with, so the arm does not pause.
+[tasks.rollout]
+args = [
+  { arg = "name" },
+  { arg = "policy", default = "act" },
+  { arg = "task", default = "" },
+  { arg = "duration", default = "60" },
+  { arg = "checkpoint", default = "last" },
+  { arg = "display", default = "true" },
+]
+depends-on = ["_follower-calibration", "_camera-setup"]
+cmd = """lerobot-rollout --strategy.type=base \
+  --policy.path=outputs/train/{{ policy }}_{{ name }}/checkpoints/{{ checkpoint }}/pretrained_model \
+  --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
+  "--robot.cameras=$ELBO_CAMERAS" \
+{% if policy == 'smolvla' %}\
+  --rename_map='{"observation.images.wrist": "observation.images.camera1"}' \
+{% elif policy == 'diffusion' %}\
+  --policy.noise_scheduler_type=DDIM --policy.num_inference_steps=10 \
+{% endif %}\
+  --task='{{ task }}' --duration={{ duration }} --display_data={{ display }}"""
+description = "Run a trained policy on the follower (args: name, policy, task, duration, checkpoint)"

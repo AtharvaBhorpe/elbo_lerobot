@@ -1,0 +1,140 @@
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+from elbo_calibration import align_leader, lerobot_calibration  # noqa: E402
+
+
+def motor(id_, center, low, high, direction=1, homing=0):
+    return {"id": id_, "drive_mode": 0, "homing_offset": homing, "range_min": low, "range_max": high,
+            "center_tick": center, "direction": direction, "lower": -1.0, "upper": 1.0, "zero_method": "stops"}
+
+
+def record(shift=0, gripper_direction=1):
+    arm = {f"joint_{i}": motor(i, 2048 + shift, 1000 + shift, 3200 + shift) for i in range(1, 7)}
+    return {**arm, "gripper": motor(7, 1200, 1192, 2644, gripper_direction)}
+
+
+def test_follower_file_has_only_lerobot_fields():
+    assert lerobot_calibration(record())["joint_3"] == {
+        "id": 3, "drive_mode": 0, "homing_offset": 0, "range_min": 1000, "range_max": 3200}
+
+
+def test_leader_zero_maps_to_follower_zero():
+    follower, leader = record(), record(shift=-300)
+    leader["joint_2"]["range_min"] += 250  # the leader's own range is narrower and off-centre
+    aligned = align_leader(leader, follower)
+    for name in ("joint_1", "joint_2"):
+        leader_mid = (aligned[name]["range_min"] + aligned[name]["range_max"]) / 2
+        follower_mid = (follower[name]["range_min"] + follower[name]["range_max"]) / 2
+        for offset in (0, 400, -700):  # ticks away from each arm's zero
+            follower_tick = follower_mid + (leader[name]["center_tick"] + offset - leader_mid)  # LeRobot's mapping
+            assert follower_tick == follower[name]["center_tick"] + offset
+        assert 0 <= aligned[name]["range_min"] < aligned[name]["range_max"] <= 4095
+
+
+def test_leader_range_is_clipped_to_the_encoder():
+    follower, leader = record(), record(shift=-1100)  # the follower's width would start below tick 0
+    aligned = align_leader(leader, follower)["joint_1"]
+    assert aligned["range_min"] >= 0
+    assert aligned["range_min"] + aligned["range_max"] == 2 * (2048 - 1100) + 1000 + 3200 - 2 * 2048
+
+
+def test_opposite_arm_joint_is_refused():
+    leader = record()
+    leader["joint_4"]["direction"] = -1
+    with pytest.raises(ValueError, match="joint_4"):
+        align_leader(leader, record())
+
+
+def test_opposite_gripper_is_flipped_in_software():
+    assert align_leader(record(gripper_direction=-1), record())["gripper"]["drive_mode"] == 1
+    assert align_leader(record(), record())["gripper"]["drive_mode"] == 0
+
+
+def test_lerobot_finds_both_elbo_classes(tmp_path):
+    from lerobot.robots.config import RobotConfig
+    from lerobot.teleoperators.config import TeleoperatorConfig
+    from lerobot.utils.import_utils import make_device_from_device_class, register_third_party_plugins
+
+    register_third_party_plugins()
+    for registry, kind in ((RobotConfig, "elbo_follower"), (TeleoperatorConfig, "elbo_leader")):
+        config = registry.get_choice_class(kind)(port="/dev/null", id="test", calibration_dir=tmp_path)
+        device = make_device_from_device_class(config)
+        assert list(device.bus.motors) == ["joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6", "gripper"]
+        assert [m.id for m in device.bus.motors.values()] == [1, 2, 3, 4, 5, 6, 7]
+        with pytest.raises(RuntimeError, match="pixi run calibrate-"):
+            device.calibrate()
+
+
+def test_twin_angles_match_the_calibrator_and_lerobot(tmp_path, monkeypatch):
+    from lerobot.motors import MotorCalibration
+    from lerobot_robot_elbo import elbo_bus
+    from lerobot_robot_elbo.twin import RAD_PER_TICK, lerobot_to_ticks, ticks_to_radians
+
+    rec = record()
+    rec["joint_2"]["direction"] = -1
+    calibration = {name: MotorCalibration(**values) for name, values in lerobot_calibration(rec).items()}
+    values = {"joint_1": 0.0, "joint_2": 30.0, "joint_6": -45.5, "gripper": 100.0}
+    ticks = lerobot_to_ticks(values, calibration)
+    assert ticks["joint_1"] == 2100 and ticks["gripper"] == 2644  # middle of 1000..3200; fully closed
+
+    bus = elbo_bus("/dev/null", calibration)  # LeRobot's own conversion, which truncates to whole ticks
+    for name, tick in ticks.items():
+        motor_id = bus.motors[name].id
+        assert abs(bus._unnormalize({motor_id: values[name]})[motor_id] - tick) < 1
+
+    radians = ticks_to_radians(ticks, rec)
+    assert radians["joint_1"] == pytest.approx(52 * RAD_PER_TICK)
+    assert radians["joint_2"] == pytest.approx(-(2100 + 30 * 4095 / 360 - 2048) * RAD_PER_TICK)
+    assert radians["gripper"] == pytest.approx(1444 * RAD_PER_TICK)
+
+
+def test_twin_serves_the_model_with_fetchable_meshes():
+    from lerobot_robot_elbo.twin import MODEL_URL, _asset
+
+    model = _asset(MODEL_URL).decode()
+    assert "../meshes/" not in model and 'filename="package://elbo_description/meshes/base.stl"' in model
+    assert '<joint name="gripper" type="fixed">' in model  # see twin._asset
+    assert _asset("package://elbo_description/meshes/base.stl")[:5] != b""
+    assert _asset("package://elbo_description/../../pixi.toml") is None
+
+
+def test_negative_servo_reading_is_wrapped():
+    from lerobot_robot_elbo.twin import ticks_to_radians
+
+    record = {"joint_6": {"direction": 1, "center_tick": 2200}}
+    assert ticks_to_radians({"joint_6": -2289}, record) == ticks_to_radians({"joint_6": 1807}, record)
+
+
+def test_button_requests_become_pixi_commands(monkeypatch, tmp_path):
+    sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+    import ui
+
+    def argv(stage, request):
+        return ui.command(stage, ui.arguments(stage, request))[2:]
+
+    monkeypatch.chdir(tmp_path)
+    assert argv("record", {"name": "cube", "episodes": 3}) == [
+        "record", "Pick up the cube and place it in the bin", "cube", "3", "false", "false"]
+    (tmp_path / "datasets/cube").mkdir(parents=True)  # an existing dataset is continued
+    assert argv("record", {"name": "cube"})[-2:] == ["true", "false"]
+    assert argv("train", {"name": "cube"}) == ["train", "cube", "act", ""]
+    assert argv("teleoperate", {}) == ["teleoperate"]
+    with pytest.raises(ValueError, match="nme"):
+        argv("replay", {"nme": "cube"})
+    with pytest.raises(ValueError, match="resume"):  # the UI decides it
+        argv("record", {"resume": True})
+    with pytest.raises(ValueError, match="needs"):
+        argv("train", {})
+
+
+def test_training_line_gives_numbers():
+    sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+    import ui
+
+    line = "INFO 2026-12-17 21:11:54 ot_train.py:894 step:2K smpl:16K loss:6.408 lr:1.0e-05 smp/s:34"
+    assert ui.metrics(line) == {"step": 2000.0, "smpl": 16000.0, "loss": 6.408, "lr": 1e-05}
+    assert ui.metrics("INFO Creating policy") is None

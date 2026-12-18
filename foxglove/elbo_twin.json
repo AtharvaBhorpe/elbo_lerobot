@@ -1,0 +1,408 @@
+{
+  "configById": {
+    "3D!elbo": {
+      "cameraState": {
+        "distance": 0.7,
+        "perspective": true,
+        "phi": 80,
+        "thetaOffset": 0,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0.12
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 100
+      },
+      "followTf": "world",
+      "followMode": "follow-pose",
+      "scene": {
+        "transforms": {
+          "visible": false,
+          "showLabel": false,
+          "editable": false
+        },
+        "meshUpAxis": "z_up"
+      },
+      "transforms": {},
+      "topics": {},
+      "layers": {
+        "288e5785-2652-5d53-9037-2df084d39bea": {
+          "layerId": "foxglove.Grid",
+          "instanceId": "288e5785-2652-5d53-9037-2df084d39bea",
+          "label": "Grid",
+          "visible": true,
+          "order": 1,
+          "frameId": "world",
+          "size": 1,
+          "divisions": 10,
+          "lineWidth": 1,
+          "color": "#248eff"
+        },
+        "e4b7de0f-a505-5bbd-bc00-638930a038e0": {
+          "layerId": "foxglove.Urdf",
+          "instanceId": "e4b7de0f-a505-5bbd-bc00-638930a038e0",
+          "label": "Follower (solid)",
+          "visible": true,
+          "order": 2,
+          "sourceType": "url",
+          "url": "package://elbo_description/urdf/elbo.urdf",
+          "framePrefix": "follower/",
+          "controlMode": "jointStates",
+          "jointStatesTopic": "/follower/joint_states",
+          "displayMode": "visual",
+          "opacity": 1
+        },
+        "f4a71c7d-01bf-5520-8003-ebbb01096d03": {
+          "layerId": "foxglove.Urdf",
+          "instanceId": "f4a71c7d-01bf-5520-8003-ebbb01096d03",
+          "label": "Leader or command (ghost)",
+          "visible": true,
+          "order": 3,
+          "sourceType": "url",
+          "url": "package://elbo_description/urdf/elbo.urdf",
+          "framePrefix": "leader/",
+          "controlMode": "jointStates",
+          "jointStatesTopic": "/leader/joint_states",
+          "displayMode": "visual",
+          "opacity": 0.35
+        }
+      }
+    },
+    "Image!wrist": {
+      "imageMode": {
+        "imageTopic": "/camera/wrist"
+      }
+    },
+    "Plot!shoulder": {
+      "paths": [
+        {
+          "value": "/follower/joint_states.joints[:]{name==\"joint_1\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j1 follower",
+          "color": "#f5774d",
+          "lineStyle": "solid"
+        },
+        {
+          "value": "/leader/joint_states.joints[:]{name==\"joint_1\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j1 leader",
+          "color": "#f5774d",
+          "lineStyle": "dashed"
+        },
+        {
+          "value": "/follower/joint_states.joints[:]{name==\"joint_2\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j2 follower",
+          "color": "#4e98e2",
+          "lineStyle": "solid"
+        },
+        {
+          "value": "/leader/joint_states.joints[:]{name==\"joint_2\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j2 leader",
+          "color": "#4e98e2",
+          "lineStyle": "dashed"
+        },
+        {
+          "value": "/follower/joint_states.joints[:]{name==\"joint_3\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j3 follower",
+          "color": "#5cd6a9",
+          "lineStyle": "solid"
+        },
+        {
+          "value": "/leader/joint_states.joints[:]{name==\"joint_3\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j3 leader",
+          "color": "#5cd6a9",
+          "lineStyle": "dashed"
+        }
+      ],
+      "showLegend": true,
+      "legendDisplay": "left",
+      "showPlotValuesInLegend": false,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 20,
+      "yAxisLabel": "degrees",
+      "timeWindowMode": "sliding",
+      "sidebarDimension": 150
+    },
+    "Plot!wrist": {
+      "paths": [
+        {
+          "value": "/follower/joint_states.joints[:]{name==\"joint_4\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j4 follower",
+          "color": "#f5774d",
+          "lineStyle": "solid"
+        },
+        {
+          "value": "/leader/joint_states.joints[:]{name==\"joint_4\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j4 leader",
+          "color": "#f5774d",
+          "lineStyle": "dashed"
+        },
+        {
+          "value": "/follower/joint_states.joints[:]{name==\"joint_5\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j5 follower",
+          "color": "#4e98e2",
+          "lineStyle": "solid"
+        },
+        {
+          "value": "/leader/joint_states.joints[:]{name==\"joint_5\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j5 leader",
+          "color": "#4e98e2",
+          "lineStyle": "dashed"
+        },
+        {
+          "value": "/follower/joint_states.joints[:]{name==\"joint_6\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j6 follower",
+          "color": "#5cd6a9",
+          "lineStyle": "solid"
+        },
+        {
+          "value": "/leader/joint_states.joints[:]{name==\"joint_6\"}.position.@degrees",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "j6 leader",
+          "color": "#5cd6a9",
+          "lineStyle": "dashed"
+        }
+      ],
+      "showLegend": true,
+      "legendDisplay": "left",
+      "showPlotValuesInLegend": false,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 20,
+      "yAxisLabel": "degrees",
+      "timeWindowMode": "sliding",
+      "sidebarDimension": 150
+    },
+    "CallService!teleoperate": {
+      "serviceName": "/pipeline/teleoperate",
+      "requestPayload": "{}",
+      "editingMode": false,
+      "layout": "vertical",
+      "timeoutSeconds": 10,
+      "buttonText": "Teleoperate",
+      "buttonTooltip": "Leader drives follower. Put both arms in the same pose first",
+      "buttonColor": "#2e7d32"
+    },
+    "CallService!next": {
+      "serviceName": "/pipeline/next_episode",
+      "requestPayload": "{}",
+      "editingMode": false,
+      "layout": "vertical",
+      "timeoutSeconds": 10,
+      "buttonText": "Next episode",
+      "buttonTooltip": "While recording: end this episode (or the reset pause) now",
+      "buttonColor": "#1565c0"
+    },
+    "CallService!redo": {
+      "serviceName": "/pipeline/redo_episode",
+      "requestPayload": "{}",
+      "editingMode": false,
+      "layout": "vertical",
+      "timeoutSeconds": 10,
+      "buttonText": "Redo episode",
+      "buttonTooltip": "While recording: throw this episode away and record it again",
+      "buttonColor": "#1565c0"
+    },
+    "CallService!stop": {
+      "serviceName": "/pipeline/stop",
+      "requestPayload": "{}",
+      "editingMode": false,
+      "layout": "vertical",
+      "timeoutSeconds": 10,
+      "buttonText": "Stop",
+      "buttonTooltip": "Stop the running stage. Support the follower first: its motors switch off",
+      "buttonColor": "#c62828"
+    },
+    "CallService!record": {
+      "serviceName": "/pipeline/record",
+      "requestPayload": "{\n  \"task\": \"Pick up the cube and place it in the bin\",\n  \"name\": \"elbo_cube\",\n  \"episodes\": 10\n}",
+      "editingMode": true,
+      "layout": "horizontal",
+      "timeoutSeconds": 10,
+      "buttonText": "Record",
+      "buttonTooltip": "Record episodes into datasets/<name>; an existing dataset is continued",
+      "buttonColor": "#2e7d32"
+    },
+    "CallService!replay": {
+      "serviceName": "/pipeline/replay",
+      "requestPayload": "{\n  \"name\": \"elbo_cube\",\n  \"episode\": 0\n}",
+      "editingMode": true,
+      "layout": "horizontal",
+      "timeoutSeconds": 10,
+      "buttonText": "Replay",
+      "buttonTooltip": "Play one recorded episode back on the follower",
+      "buttonColor": "#2e7d32"
+    },
+    "CallService!train": {
+      "serviceName": "/pipeline/train",
+      "requestPayload": "{\n  \"name\": \"elbo_cube\",\n  \"policy\": \"act\"\n}",
+      "editingMode": true,
+      "layout": "horizontal",
+      "timeoutSeconds": 10,
+      "buttonText": "Train",
+      "buttonTooltip": "Train a policy (act, diffusion or smolvla) on datasets/<name>; the arm is not used",
+      "buttonColor": "#2e7d32"
+    },
+    "CallService!rollout": {
+      "serviceName": "/pipeline/rollout",
+      "requestPayload": "{\n  \"name\": \"elbo_cube\",\n  \"policy\": \"act\",\n  \"duration\": 60\n}",
+      "editingMode": true,
+      "layout": "horizontal",
+      "timeoutSeconds": 10,
+      "buttonText": "Rollout",
+      "buttonTooltip": "Run the trained policy on the follower for <duration> seconds",
+      "buttonColor": "#2e7d32"
+    },
+    "Plot!loss": {
+      "paths": [
+        {
+          "value": "/train/metrics.loss",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "loss"
+        },
+        {
+          "value": "/train/metrics.l1_loss",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "l1 loss"
+        }
+      ],
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 3600
+    },
+    "RosOut!log": {
+      "topicToRender": "/pipeline/log"
+    },
+    "RawMessages!status": {
+      "topicPath": "/pipeline/status",
+      "expansion": "all"
+    },
+    "Tab!stages": {
+      "activeTabIdx": 0,
+      "tabs": [
+        {
+          "title": "Record",
+          "layout": "CallService!record"
+        },
+        {
+          "title": "Replay",
+          "layout": {
+            "first": "CallService!replay",
+            "second": "Image!recorded",
+            "direction": "column",
+            "splitPercentage": 35
+          }
+        },
+        {
+          "title": "Train",
+          "layout": {
+            "first": "CallService!train",
+            "second": "Plot!loss",
+            "direction": "column"
+          }
+        },
+        {
+          "title": "Rollout",
+          "layout": "CallService!rollout"
+        },
+        {
+          "title": "Joints",
+          "layout": {
+            "first": "Plot!shoulder",
+            "second": "Plot!wrist",
+            "direction": "column"
+          }
+        }
+      ]
+    },
+    "Image!recorded": {
+      "imageMode": {
+        "imageTopic": "/camera/wrist_recorded"
+      }
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "direction": "row",
+    "first": {
+      "direction": "column",
+      "first": "3D!elbo",
+      "second": {
+        "direction": "row",
+        "first": "RawMessages!status",
+        "second": "RosOut!log",
+        "splitPercentage": 35
+      },
+      "splitPercentage": 72
+    },
+    "second": {
+      "direction": "column",
+      "first": "Image!wrist",
+      "second": {
+        "direction": "column",
+        "first": {
+          "direction": "row",
+          "first": {
+            "direction": "row",
+            "first": "CallService!teleoperate",
+            "second": "CallService!next",
+            "splitPercentage": 50
+          },
+          "second": {
+            "direction": "row",
+            "first": "CallService!redo",
+            "second": "CallService!stop",
+            "splitPercentage": 50
+          },
+          "splitPercentage": 50
+        },
+        "second": "Tab!stages",
+        "splitPercentage": 16
+      },
+      "splitPercentage": 42
+    },
+    "splitPercentage": 52
+  }
+}
