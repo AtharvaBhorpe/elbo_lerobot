@@ -27,9 +27,9 @@ platforms = ["linux-64"]
 lerobot = { version = "==0.7.0", extras = ["training", "diffusion", "smolvla"] }
 
 [environments]
-default = ["arm", "gpu"]
-robot = ["arm"]
-desk = ["gpu"]
+default = { features = ["arm", "gpu"], solve-group = "main" }
+robot = { features = ["arm"], solve-group = "main" }
+desk = { features = ["gpu"], solve-group = "main" }
 
 # The devices of your machine (the two controller boards, the wrist camera, the Foxglove layout) are set in
 # `local.env`, which Git does not track: copy `local.env.example`. scripts/local_env.sh loads it.
