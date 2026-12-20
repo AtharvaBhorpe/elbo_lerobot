@@ -65,3 +65,13 @@ def dataset_calibration(root: Path) -> str | None:
         return json.loads((root / STAMP).read_text())["follower"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def video_codec(root: Path) -> str | None:
+    """The codec of a dataset's videos as `meta/info.json` records it, or None when the file does not say."""
+    try:
+        features = json.loads((root / "meta/info.json").read_text())["features"]
+        codecs = [feature["info"]["video.codec"] for feature in features.values() if feature.get("dtype") == "video"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return codecs[0] if codecs else None

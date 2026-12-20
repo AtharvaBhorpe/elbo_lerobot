@@ -39,7 +39,7 @@ from lerobot_robot_elbo import elbo_bus
 from lerobot_robot_elbo.twin import RELAY_SOCKET, Twin, follower_record_path, load_record, ticks_to_radians
 from backup_calibration import backup, calibration_repo, calibration_set
 from datasets_hub import DATASETS, ensure_local, is_pushed, require_account, upload_stamp
-from robot_state import STAMP, calibration_identity, dataset_calibration, stamp_dataset, versions
+from robot_state import STAMP, calibration_identity, dataset_calibration, stamp_dataset, versions, video_codec
 
 # stage: does it use the arms. A stage's request fields and their defaults are its pixi task's arguments.
 STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "rollout": True,
@@ -47,6 +47,7 @@ STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "
 CALIBRATES = {"calibrate-follower": "follower", "calibrate-leader": "leader"}  # stage: the arm whose new calibration is backed up
 NEEDS_ACCOUNT = {"record", "replay", "rollout", "train"}  # stages whose task names $HF_USER
 PREPARED = {"record", "replay", "rollout"}  # stages that look at a dataset before they start (see Pipeline.prepare)
+UPLOAD_TIMEOUT = 60  # seconds the upload of a calibration stamp may take
 PROMPT_WAIT = 0.3  # seconds of silence after which an unfinished line (a question from `input()`) is shown
 
 
@@ -131,6 +132,8 @@ class Pipeline:
         self.start_lock = threading.Lock()
         self.terminal_lock = threading.Lock()  # a write or a signal to the stage, against the stage's terminal closing
         self.backing_up = False  # the calibration stage has ended; its backup is running
+        self.network = ""  # the name of a dataset while it is looked for or downloaded before a stage, or its stamp is uploaded after one
+        self.network_refusal = ""
         self.version = versions(Path(__file__).parents[1])
         self.pushed: dict[str, bool] = {}  # dataset name: is it fully on Hugging Face; the status reads this, it never asks the network
         self.refresh_pushed()
@@ -197,8 +200,11 @@ class Pipeline:
         return {**{stage: start(stage) for stage in STAGES}, **{name: key(name) for name in RECORD_KEYS}, "answer": answer, "stop": stop}
 
     def check_not_backing_up(self) -> None:
+        """Refuse while the pipeline is neither idle nor running a stage: a backup, a download or an upload is going on."""
         if self.backing_up:
             raise RuntimeError("Backing up the new calibration. Wait until it is done.")
+        if self.network:
+            raise RuntimeError(self.network_refusal)
 
     def to_stage(self, data: bytes) -> None:
         """Write to the running stage's terminal; refused once the stage has ended (its terminal is closed and its number may be reused)."""
@@ -221,13 +227,19 @@ class Pipeline:
         try:
             name = values["name"]
             if stage in ("record", "replay"):
-                if not Path(DATASETS, name).is_dir():
-                    self.say(f"Downloading {name} from Hugging Face...")
-                found = ensure_local(name)
+                self.network, self.network_refusal = f"downloading {name}", f"Downloading {name} from Hugging Face. Wait until it is done."
+                try:
+                    if not Path(DATASETS, name).is_dir():
+                        self.say(f"Looking for {name} on Hugging Face...")
+                    found = ensure_local(name, on_download=lambda: self.say(f"Downloading {name} from Hugging Face..."))
+                finally:
+                    self.network = ""
                 if stage == "replay" and not found:
                     raise RuntimeError(f"There is no dataset {name} here or on Hugging Face.")
                 if stage == "record":
                     values["resume"] = found  # an existing dataset is continued
+                    if found and (codec := video_codec(Path(DATASETS, name))) and "264" not in codec:
+                        raise RuntimeError(f"{name} was recorded with {codec} video and cannot be continued. Use a new name.")
             if warning := self.calibration_warning(name):
                 self.say(warning, LogLevel.Warning)
         except Exception as error:
@@ -246,8 +258,8 @@ class Pipeline:
         if old and old != new:
             return f"{name} was recorded with calibration {old}; the follower now has {new}. Motion may be offset."
 
-    def stamp(self, name: str) -> None:
-        """Note the follower's calibration in a dataset that was just recorded, and add the note to its Hugging Face repository."""
+    def stamp(self, name: str, upload: bool) -> None:
+        """Note the follower's calibration in a dataset that was just recorded; when `upload`, add the note to its Hugging Face repository."""
         root = Path(DATASETS, name)
         try:
             if not (root / "meta/info.json").is_file() or (root / STAMP).exists():  # nothing was saved, or the dataset keeps its stamp
@@ -256,10 +268,27 @@ class Pipeline:
         except (OSError, ValueError, KeyError) as error:
             self.say(f"{name} was not stamped with the follower's calibration: {error}", LogLevel.Warning)
             return
+        if not upload:
+            return
+        self.network, self.network_refusal = f"finishing {name}", f"Finishing {name}. Wait until it is done."
         try:
-            upload_stamp(name)
-        except Exception as error:  # LeRobot uploaded the dataset; only the note is missing there
-            self.say(f"The calibration stamp of {name} is saved here but not on Hugging Face: {error}", LogLevel.Warning)
+            failure = []
+
+            def send():
+                try:
+                    upload_stamp(name)
+                except Exception as error:
+                    failure.append(error)
+
+            sender = threading.Thread(target=send, daemon=True)
+            sender.start()
+            sender.join(UPLOAD_TIMEOUT)
+            if sender.is_alive():
+                failure.append(TimeoutError(f"no answer within {UPLOAD_TIMEOUT} s"))
+        finally:
+            self.network = ""
+        if failure:  # LeRobot uploaded the dataset; only the note is missing there
+            self.say(f"The calibration stamp of {name} is saved here but not on Hugging Face: {failure[0]}", LogLevel.Warning)
 
     def refresh_pushed(self) -> None:
         """Ask the Hub, in the background, which local datasets are fully uploaded."""
@@ -312,8 +341,8 @@ class Pipeline:
         try:
             if stage in CALIBRATES and not code:
                 self.back_up(CALIBRATES[stage])
-            if stage == "record" and not code:
-                self.stamp(self.replaying[0])
+            if stage == "record":  # a recording whose upload failed still carries its calibration
+                self.stamp(self.replaying[0], upload=not code)
         finally:
             self.backing_up = False
             self.stage = None  # the main loop takes the arms back
@@ -416,7 +445,7 @@ class Pipeline:
         except (OSError, ValueError, KeyError):  # no record, or one that is damaged: the status still goes out
             identity = {"id": "", "date": None}
         return {
-            "stage": "backing up the new calibration" if self.backing_up else self.stage or "idle",
+            "stage": "backing up the new calibration" if self.backing_up else self.network or self.stage or "idle",
             "seconds": round(time.time() - self.started) if self.stage else 0,
             "last_line": self.last_line,
             "datasets": datasets,  # name: {episodes, pushed}

@@ -50,10 +50,10 @@ def calibration_repo() -> Path:
 
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    """Run git in the repository, never asking for a password and never for longer than GIT_TIMEOUT; a failure raises with git's own reason."""
+    """Run git in the repository, never asking for a password or an ssh passphrase and never for longer than GIT_TIMEOUT; a failure raises with git's own reason."""
     argv = ["git", "-C", str(repo), *args]
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=GIT_TIMEOUT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=GIT_TIMEOUT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")})
     except subprocess.TimeoutExpired:
         done = subprocess.CompletedProcess(argv, 124, "", f"git did not finish within {GIT_TIMEOUT} s (is the network down?)")
     if check and done.returncode:

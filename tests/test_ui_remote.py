@@ -276,9 +276,10 @@ def datasets(pipeline, monkeypatch, tmp_path):
     return tmp_path / "datasets"
 
 
-def make_dataset(root, name, stamp=None, episodes=2):
+def make_dataset(root, name, stamp=None, episodes=2, codec="h264"):
     (root / name / "meta").mkdir(parents=True)
-    (root / name / "meta/info.json").write_text(json.dumps({"total_episodes": episodes}))
+    features = {"observation.images.wrist": {"dtype": "video", "info": {"video.codec": codec}}} if codec else {}
+    (root / name / "meta/info.json").write_text(json.dumps({"total_episodes": episodes, "features": features}))
     if stamp:
         (root / name / "meta/elbo_calibration.json").write_text(json.dumps({"follower": stamp}))
 
@@ -297,26 +298,52 @@ def test_a_stage_that_names_the_account_is_refused_without_one(pipeline, monkeyp
     assert pipeline.requests.qsize() == 0 and not pipeline.pending
 
 
-def test_a_download_does_not_hold_the_service_handler(pipeline, ui, monkeypatch, datasets):
-    release = threading.Event()
-    monkeypatch.setattr(ui, "ensure_local", lambda name: release.wait(5) or True)
+def refused_with(pipeline, message):
+    for name, request in (("answer", {"text": "y"}), ("stop", {}), ("next_episode", {}), ("teleoperate", {}), ("replay", {"name": "x", "episode": "0"})):
+        with pytest.raises(RuntimeError, match=message):
+            pipeline.call(name, request)
+
+
+def test_a_download_does_not_hold_the_service_handler_and_shows_as_a_state(pipeline, ui, monkeypatch, datasets):
+    inside, release = threading.Event(), threading.Event()
+
+    def download(name, on_download=None):
+        inside.set()
+        assert release.wait(5)
+        on_download()
+        return True
+
+    monkeypatch.setattr(ui, "ensure_local", download)
     pipeline.call("replay", {"name": "cube", "episode": "0"})  # returns while the download is going on
-    assert pipeline.wait_for_log("Downloading cube from Hugging Face...") and pipeline.requests.qsize() == 0
-    with pytest.raises(RuntimeError, match="replay is starting"):
-        pipeline.call("teleoperate", {})
-    release.set()
-    assert wait_until(lambda: pipeline.requests.qsize() == 1, 5)
+    try:
+        assert inside.wait(5) and pipeline.wait_for_log("Looking for cube on Hugging Face...") and not any("Downloading" in line for line in pipeline.lines)
+        refused_with(pipeline, r"Downloading cube from Hugging Face\. Wait until it is done\.")
+        assert pipeline.status_message()["stage"] == "downloading cube" and pipeline.requests.qsize() == 0
+    finally:
+        release.set()
+    assert wait_until(lambda: pipeline.requests.qsize() == 1, 5) and pipeline.wait_for_log("Downloading cube from Hugging Face...")
+    assert pipeline.status_message()["stage"] == "idle"
+
+
+def test_the_download_state_ends_when_the_download_fails(pipeline, ui, monkeypatch, datasets):
+    def broken(name, on_download=None):
+        raise OSError("no network")
+
+    monkeypatch.setattr(ui, "ensure_local", broken)
+    pipeline.call("replay", {"name": "cube", "episode": "0"})
+    assert pipeline.wait_for_log("replay did not start") and wait_until(lambda: pipeline.status_message()["stage"] == "idle", 5)
+    pipeline.call("teleoperate", {})
 
 
 def test_a_dataset_that_is_here_is_not_downloaded_again(pipeline, ui, monkeypatch, datasets):
     make_dataset(datasets, "cube")
-    monkeypatch.setattr(ui, "ensure_local", lambda name: True)
+    monkeypatch.setattr(ui, "ensure_local", lambda name, on_download=None: True)
     pipeline.call("replay", {"name": "cube", "episode": "0"})
     assert wait_until(lambda: pipeline.requests.qsize() == 1, 5) and not any("Downloading" in line for line in pipeline.lines)
 
 
 def test_replay_of_a_dataset_that_exists_nowhere_ends_with_a_line_and_frees_the_server(pipeline, ui, monkeypatch, datasets):
-    monkeypatch.setattr(ui, "ensure_local", lambda name: False)
+    monkeypatch.setattr(ui, "ensure_local", lambda name, on_download=None: False)
     pipeline.call("replay", {"name": "nope", "episode": "0"})
     assert pipeline.wait_for_log("There is no dataset nope") and wait_until(lambda: not pipeline.pending, 5)
     assert pipeline.requests.qsize() == 0
@@ -324,7 +351,7 @@ def test_replay_of_a_dataset_that_exists_nowhere_ends_with_a_line_and_frees_the_
 
 
 def test_a_failed_download_ends_with_a_line_and_frees_the_server(pipeline, ui, monkeypatch, datasets):
-    def broken(name):
+    def broken(name, on_download=None):
         raise OSError("no network")
 
     monkeypatch.setattr(ui, "ensure_local", broken)
@@ -335,7 +362,7 @@ def test_a_failed_download_ends_with_a_line_and_frees_the_server(pipeline, ui, m
 
 @pytest.mark.parametrize("found", [True, False])
 def test_record_continues_a_dataset_that_exists_here_or_on_the_hub(pipeline, ui, monkeypatch, datasets, found):
-    monkeypatch.setattr(ui, "ensure_local", lambda name: found)
+    monkeypatch.setattr(ui, "ensure_local", lambda name, on_download=None: found)
     pipeline.call("record", {"name": "cube"})
     assert wait_until(lambda: pipeline.requests.qsize() == 1, 5)
     assert pipeline.requests.get()[1]["resume"] is found
@@ -344,14 +371,14 @@ def test_record_continues_a_dataset_that_exists_here_or_on_the_hub(pipeline, ui,
 @pytest.mark.parametrize("stage, request_fields", [("replay", {"episode": "0"}), ("record", {}), ("rollout", {})])
 def test_another_calibration_warns_and_still_starts(pipeline, ui, monkeypatch, datasets, stage, request_fields):
     make_dataset(datasets, "cube", stamp="aaaaaaaa")
-    monkeypatch.setattr(ui, "ensure_local", lambda name: True)
+    monkeypatch.setattr(ui, "ensure_local", lambda name, on_download=None: True)
     pipeline.call(stage, {"name": "cube", **request_fields})
     assert pipeline.wait_for_log(f"cube was recorded with calibration aaaaaaaa; the follower now has {follower_id(pipeline)}. Motion may be offset.")
     assert wait_until(lambda: pipeline.requests.qsize() == 1, 5)
 
 
 def test_the_same_calibration_or_no_stamp_gives_no_warning(pipeline, ui, monkeypatch, datasets):
-    monkeypatch.setattr(ui, "ensure_local", lambda name: True)
+    monkeypatch.setattr(ui, "ensure_local", lambda name, on_download=None: True)
     make_dataset(datasets, "same", stamp=follower_id(pipeline))
     make_dataset(datasets, "old")
     for name in ("same", "old"):
@@ -396,13 +423,10 @@ def test_a_failed_stamp_upload_is_a_warning_and_the_server_goes_on(pipeline, ui,
     pipeline.call("teleoperate", {})
 
 
-def test_a_recording_that_fails_or_saved_nothing_is_not_stamped(pipeline, datasets, uploads):
-    make_dataset(datasets, "cube")
-    pipeline.run_fake("record", child=["false"], values={"name": "cube"})
-    pipeline.wait_idle()
+def test_a_recording_that_saved_nothing_is_not_stamped(pipeline, datasets, uploads):
     pipeline.run_fake("record", child=["true"], values={"name": "empty"})  # stopped before the first episode was saved
     pipeline.wait_idle()
-    assert not (datasets / "cube/meta/elbo_calibration.json").exists() and not (datasets / "empty").exists() and uploads == []
+    assert not (datasets / "empty").exists() and uploads == []
 
 
 def test_status_reports_episodes_and_the_cached_push_state_without_asking_the_hub(pipeline, ui, monkeypatch, datasets):
@@ -460,3 +484,63 @@ def test_answer_and_stop_are_refused_once_a_stage_has_ended(pipeline):
         with pytest.raises(RuntimeError, match="Nothing is running"):
             pipeline.call(name, {"text": "y"})
     pipeline.pipeline.stage = None
+
+
+def test_a_dataset_recorded_with_another_codec_is_not_continued(pipeline, ui, monkeypatch, datasets):
+    make_dataset(datasets, "old", codec="av1")
+    monkeypatch.setattr(ui, "ensure_local", lambda name, on_download=None: True)
+    pipeline.call("record", {"name": "old"})
+    assert pipeline.wait_for_log("old was recorded with av1 video and cannot be continued. Use a new name.") and wait_until(lambda: not pipeline.pending, 5)
+    assert pipeline.requests.qsize() == 0
+
+
+@pytest.mark.parametrize("codec", ["h264", "libx264", None])
+def test_h264_and_an_unknown_codec_are_continued(pipeline, ui, monkeypatch, datasets, codec):
+    make_dataset(datasets, "cube", codec=codec)
+    monkeypatch.setattr(ui, "ensure_local", lambda name, on_download=None: True)
+    pipeline.call("record", {"name": "cube"})
+    assert wait_until(lambda: pipeline.requests.qsize() == 1, 5)
+
+
+def test_a_recording_that_ends_with_an_error_is_stamped_but_not_uploaded(pipeline, datasets, uploads):
+    make_dataset(datasets, "cube")
+    pipeline.run_fake("record", child=["false"], values={"name": "cube"})
+    pipeline.wait_idle()
+    assert json.loads((datasets / "cube/meta/elbo_calibration.json").read_text()) == {"follower": follower_id(pipeline)} and uploads == []
+
+
+def test_the_stamp_upload_shows_as_a_state_and_ends(pipeline, ui, monkeypatch, datasets):
+    make_dataset(datasets, "cube")
+    inside, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(ui, "upload_stamp", lambda name: (inside.set(), release.wait(10)))
+    pipeline.run_fake("record", child=["true"], values={"name": "cube"})
+    try:
+        assert inside.wait(5)
+        refused_with(pipeline, r"Finishing cube\. Wait until it is done\.")
+        assert pipeline.status_message()["stage"] == "finishing cube"
+    finally:
+        release.set()
+    pipeline.wait_idle()
+    assert pipeline.status_message()["stage"] == "idle"
+
+
+def test_a_stamp_upload_that_hangs_is_given_up(pipeline, ui, monkeypatch, datasets):
+    make_dataset(datasets, "cube")
+    release = threading.Event()
+    monkeypatch.setattr(ui, "UPLOAD_TIMEOUT", 0.3)
+    monkeypatch.setattr(ui, "upload_stamp", lambda name: release.wait(10))
+    pipeline.run_fake("record", child=["true"], values={"name": "cube"})
+    try:
+        pipeline.wait_idle()
+        assert pipeline.wait_for_log("not on Hugging Face") and pipeline.status_message()["stage"] == "idle"
+    finally:
+        release.set()
+
+
+def test_a_download_in_staging_is_not_listed_as_a_dataset(pipeline, ui, monkeypatch, datasets):
+    make_dataset(datasets / ".partial", "half")
+    make_dataset(datasets, "cube")
+    monkeypatch.setattr(ui, "is_pushed", lambda name: True)
+    pipeline.pipeline.refresh_pushed()
+    pipeline.refresher.join()
+    assert list(pipeline.status_message()["datasets"]) == ["cube"] and list(pipeline.pushed) == ["cube"]

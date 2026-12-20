@@ -2,6 +2,7 @@
 
 import json
 import sys
+import threading
 from pathlib import Path
 
 import httpx
@@ -16,6 +17,11 @@ from robot_state import dataset_calibration, stamp_dataset  # noqa: E402
 @pytest.fixture(autouse=True)
 def account(monkeypatch):
     monkeypatch.setenv("HF_USER", "someone")
+
+
+@pytest.fixture(autouse=True)
+def repository_exists(monkeypatch):
+    monkeypatch.setattr(datasets_hub, "repo_exists", lambda repo, repo_type: True)
 
 
 def not_found() -> RepositoryNotFoundError:
@@ -156,3 +162,51 @@ def test_a_dataset_without_a_readable_stamp_has_no_calibration(tmp_path):
     (tmp_path / "meta").mkdir()
     (tmp_path / "meta/elbo_calibration.json").write_text("{")
     assert dataset_calibration(tmp_path) is None
+
+
+def test_a_download_that_never_finishes_leaves_no_dataset_behind(tmp_path, monkeypatch):
+    """The service stops in the middle of a download: no exception reaches the downloading thread."""
+    written, release = threading.Event(), threading.Event()
+
+    def stuck(repo, repo_type, local_dir):
+        write_info(Path(local_dir), 3)
+        written.set()
+        release.wait(10)
+        raise SystemExit
+
+    monkeypatch.setattr(datasets_hub, "snapshot_download", stuck)
+    def download():
+        with pytest.raises(SystemExit):
+            datasets_hub.ensure_local("cube", tmp_path)
+
+    thread = threading.Thread(target=download, daemon=True)
+    thread.start()
+    try:
+        assert written.wait(5)
+        assert not (tmp_path / "cube").exists() and not list(tmp_path.glob("*/meta/info.json"))
+    finally:
+        release.set()
+        thread.join(5)
+
+
+def test_a_finished_download_is_moved_into_place_and_a_stale_staging_folder_is_removed(tmp_path, monkeypatch):
+    (tmp_path / ".partial/cube").mkdir(parents=True)
+    (tmp_path / ".partial/cube/stale").write_text("x")
+
+    def download(repo, repo_type, local_dir):
+        assert not (Path(local_dir) / "stale").exists() and Path(local_dir).parent.name == ".partial"
+        write_info(Path(local_dir), 3)
+
+    monkeypatch.setattr(datasets_hub, "snapshot_download", download)
+    assert datasets_hub.ensure_local("cube", tmp_path)
+    assert (tmp_path / "cube/meta/info.json").is_file() and not (tmp_path / ".partial/cube").exists()
+
+
+def test_the_download_callback_runs_only_when_there_is_something_to_download(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(datasets_hub, "repo_exists", lambda repo, repo_type: False)
+    monkeypatch.setattr(datasets_hub, "snapshot_download", lambda *args, **kwargs: pytest.fail("downloaded"))
+    assert datasets_hub.ensure_local("nope", tmp_path, on_download=lambda: calls.append(1)) is False and calls == []
+    monkeypatch.setattr(datasets_hub, "repo_exists", lambda repo, repo_type: True)
+    monkeypatch.setattr(datasets_hub, "snapshot_download", lambda repo, repo_type, local_dir: write_info(Path(local_dir), 1))
+    assert datasets_hub.ensure_local("cube", tmp_path, on_download=lambda: calls.append(1)) and calls == [1]

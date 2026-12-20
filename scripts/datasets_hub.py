@@ -14,7 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from huggingface_hub import hf_hub_download, snapshot_download, upload_file
+from huggingface_hub import hf_hub_download, repo_exists, snapshot_download, upload_file
 from huggingface_hub.errors import RepositoryNotFoundError
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -38,22 +38,31 @@ def repo_id(name: str) -> str:
     return f"{os.environ['HF_USER']}/{name}"
 
 
-def ensure_local(name: str, root: Path = DATASETS) -> bool:
+def ensure_local(name: str, root: Path = DATASETS, on_download=None) -> bool:
     """True if `root/name` exists or was downloaded; False if there is no such dataset on the Hub.
 
-    A download that fails or is interrupted leaves nothing behind, so the next call does not take half a dataset for a whole one.
+    `on_download()` is called once it is known that there is something to download. The download goes to `root/.partial/<name>` and is
+    moved to `root/name` only when it is complete, so a download that fails, is interrupted or is cut off with the whole process
+    (a restart, a power cut) never leaves a half-filled `root/name` that a later call would take for a whole dataset.
     """
     repo = repo_id(name)
     folder = root / name
     if folder.is_dir():
         return True
+    staging = root / ".partial" / name
+    shutil.rmtree(staging, ignore_errors=True)  # what an earlier, cut-off download left
     try:
-        snapshot_download(repo, repo_type="dataset", local_dir=folder)
+        if not repo_exists(repo, repo_type="dataset"):
+            return False
+        if on_download:
+            on_download()
+        snapshot_download(repo, repo_type="dataset", local_dir=staging)
+        os.replace(staging, folder)
     except RepositoryNotFoundError:
-        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(staging, ignore_errors=True)
         return False
     except BaseException:
-        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(staging, ignore_errors=True)
         raise
     return True
 

@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 from backup_calibration import backup, restore  # noqa: E402
-from robot_state import calibration_identity, versions  # noqa: E402
+from robot_state import calibration_identity, video_codec, versions  # noqa: E402
 
 
 
@@ -258,3 +258,38 @@ def test_a_stalled_git_push_is_reported_as_not_pushed_and_never_asks_for_a_passw
         backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {}}'))
     assert "set1" in git("log", "-1", "--format=%B", cwd=repo)
     assert (tmp_path / "seen").read_text().strip() == "prompt=0"
+
+
+@pytest.mark.parametrize("info, codec", [
+    ({"features": {"observation.state": {"dtype": "float32"}, "observation.images.wrist": {"dtype": "video", "info": {"video.codec": "av1"}}}}, "av1"),
+    ({"features": {"observation.images.wrist": {"dtype": "video", "info": {}}}}, None),
+    ({"features": {}}, None),
+    ({}, None),
+])
+def test_the_video_codec_is_read_from_the_dataset_info(tmp_path, info, codec):
+    (tmp_path / "meta").mkdir()
+    (tmp_path / "meta/info.json").write_text(json.dumps(info))
+    assert video_codec(tmp_path) == codec
+
+
+def test_a_missing_or_damaged_info_file_has_no_codec(tmp_path):
+    assert video_codec(tmp_path) is None
+    (tmp_path / "meta").mkdir()
+    (tmp_path / "meta/info.json").write_text("{")
+    assert video_codec(tmp_path) is None
+
+
+def test_git_never_waits_for_an_ssh_prompt(tmp_path, remote, monkeypatch):
+    bare, repo = remote
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "git").write_text(f'#!/bin/sh\necho "ssh=$GIT_SSH_COMMAND" >> {tmp_path}/seen\nexec {shutil.which("git")} "$@"\n')
+    (fake / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {}}'))
+    assert set((tmp_path / "seen").read_text().split("\n")) == {"ssh=ssh -o BatchMode=yes", ""}
+    (tmp_path / "seen").unlink()
+    monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i mykey")  # the user's own setting stays
+    backup(repo, "set1", make_workspace(tmp_path / "b", '{"motors": {"a": 1}}'))
+    assert set((tmp_path / "seen").read_text().split("\n")) == {"ssh=ssh -i mykey", ""}
