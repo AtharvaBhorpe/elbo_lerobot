@@ -38,7 +38,16 @@ from lerobot_robot_elbo.twin import RELAY_SOCKET, Twin, follower_record_path, lo
 
 # stage: does it use the arms. A stage's request fields and their defaults are its pixi task's arguments.
 STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "rollout": True}
-TASKS = tomllib.loads(Path("pixi.toml").read_text())["tasks"]
+
+
+def task_table() -> dict:
+    """The pixi tasks the stages run: the top-level ones and those of the arm and gpu features (train lives in gpu)."""
+    manifest = tomllib.loads(Path("pixi.toml").read_text())
+    features = manifest.get("feature", {})
+    return {**manifest.get("tasks", {}), **features.get("arm", {}).get("tasks", {}), **features.get("gpu", {}).get("tasks", {})}
+
+
+TASKS = task_table()
 RECORD_KEYS = {"next_episode": b"n", "redo_episode": b"r"}  # LeRobot reads these from the stage's terminal
 ARMS = {
     "follower": (os.environ["ELBO_FOLLOWER_PORT"], follower_record_path()),
@@ -65,7 +74,8 @@ def arguments(stage: str, request: dict) -> dict:
 
 
 def command(stage: str, values: dict) -> list[str]:
-    return ["pixi", "run", stage, *(str(value).lower() if isinstance(value, bool) else str(value) for value in values.values())]
+    environment = os.environ.get("PIXI_ENVIRONMENT_NAME", "default")
+    return ["pixi", "run", "-e", environment, stage, *(str(value).lower() if isinstance(value, bool) else str(value) for value in values.values())]
 
 
 def metrics(line: str) -> dict | None:

@@ -55,6 +55,7 @@ def test_opposite_gripper_is_flipped_in_software():
 
 
 def test_lerobot_finds_both_elbo_classes(tmp_path):
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
     from lerobot.robots.config import RobotConfig
     from lerobot.teleoperators.config import TeleoperatorConfig
     from lerobot.utils.import_utils import make_device_from_device_class, register_third_party_plugins
@@ -70,6 +71,7 @@ def test_lerobot_finds_both_elbo_classes(tmp_path):
 
 
 def test_twin_angles_match_the_calibrator_and_lerobot(tmp_path, monkeypatch):
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
     from lerobot.motors import MotorCalibration
     from lerobot_robot_elbo import elbo_bus
     from lerobot_robot_elbo.twin import RAD_PER_TICK, lerobot_to_ticks, ticks_to_radians
@@ -93,6 +95,7 @@ def test_twin_angles_match_the_calibrator_and_lerobot(tmp_path, monkeypatch):
 
 
 def test_twin_serves_the_model_with_fetchable_meshes():
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
     from lerobot_robot_elbo.twin import MODEL_URL, _asset
 
     model = _asset(MODEL_URL).decode()
@@ -103,18 +106,20 @@ def test_twin_serves_the_model_with_fetchable_meshes():
 
 
 def test_negative_servo_reading_is_wrapped():
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
     from lerobot_robot_elbo.twin import ticks_to_radians
 
     record = {"joint_6": {"direction": 1, "center_tick": 2200}}
     assert ticks_to_radians({"joint_6": -2289}, record) == ticks_to_radians({"joint_6": 1807}, record)
 
 
-def test_button_requests_become_pixi_commands(monkeypatch, tmp_path):
-    sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
-    import ui
+def test_button_requests_become_pixi_commands(ui, monkeypatch, tmp_path):
+    monkeypatch.setenv("PIXI_ENVIRONMENT_NAME", "robot")
 
     def argv(stage, request):
-        return ui.command(stage, ui.arguments(stage, request))[2:]
+        command = ui.command(stage, ui.arguments(stage, request))
+        assert command[:4] == ["pixi", "run", "-e", "robot"]
+        return command[4:]
 
     monkeypatch.chdir(tmp_path)
     assert argv("record", {"name": "cube", "episodes": 3}) == [
@@ -131,10 +136,11 @@ def test_button_requests_become_pixi_commands(monkeypatch, tmp_path):
         argv("train", {})
 
 
-def test_training_line_gives_numbers():
-    sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
-    import ui
+def test_stage_arguments_come_from_the_arm_feature(ui):
+    assert "task" in {item["arg"] for item in ui.TASKS["record"]["args"]}
 
+
+def test_training_line_gives_numbers(ui):
     line = "INFO 2026-12-17 21:11:54 ot_train.py:894 step:2K smpl:16K loss:6.408 lr:1.0e-05 smp/s:34"
     assert ui.metrics(line) == {"step": 2000.0, "smpl": 16000.0, "loss": 6.408, "lr": 1e-05}
     assert ui.metrics("INFO Creating policy") is None
