@@ -103,7 +103,20 @@ def test_twin_serves_the_model_with_fetchable_meshes(monkeypatch):
     assert "../meshes/" not in model and 'filename="package://elbo_description/meshes/base.stl"' in model
     assert '<joint name="gripper" type="fixed">' in model  # see twin._asset
     assert _asset("package://elbo_description/meshes/base.stl")[:5] != b""
-    assert _asset("package://elbo_description/../../pixi.toml") is None
+
+
+def test_twin_refuses_a_path_outside_the_package(monkeypatch, tmp_path):
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
+    from lerobot_robot_elbo import twin
+
+    package = tmp_path / "pkg"
+    (package / "meshes").mkdir(parents=True)
+    (package / "meshes" / "part.stl").write_bytes(b"solid")
+    (tmp_path / "secret.txt").write_text("secret")  # a real file the traversal would reach
+    monkeypatch.setattr(twin, "files", lambda name: package)
+
+    assert twin._asset("package://elbo_description/meshes/part.stl") == b"solid"
+    assert twin._asset("package://elbo_description/../secret.txt") is None
 
 
 def test_negative_servo_reading_is_wrapped():
