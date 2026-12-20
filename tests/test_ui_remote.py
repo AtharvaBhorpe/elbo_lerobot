@@ -811,3 +811,98 @@ def test_the_rollout_command_is_one_the_installed_lerobot_accepts(policy, monkey
     assert config.robot.max_relative_target == 5.0 and type(config.robot.max_relative_target) is float  # LeRobot clips only with a float
     assert config.return_to_initial_position is False
     assert config.rename_map == ({"observation.images.wrist": "observation.images.camera1"} if policy == "smolvla" else {})
+
+
+# --- values typed into Foxglove reach a shell command: every field is checked before a stage is queued ---
+
+
+@pytest.mark.parametrize("task", ["it's", 'say "hi"', "cost $5", "`id`", "one\ntwo", "a; b", "a|b", "a\\b", "a&b", "x" * 201])
+def test_a_task_with_anything_but_plain_words_is_refused(ui, task):
+    with pytest.raises(ValueError, match="task.*letters, digits, spaces"):
+        ui.arguments("record", {"name": "cube", "task": task})
+
+
+def test_a_normal_task_sentence_passes(ui):
+    sentence = "Pick up the cube, and place it in the bin. Step_1 - go"
+    assert ui.arguments("record", {"name": "cube", "task": sentence})["task"] == sentence
+    assert ui.arguments("rollout", {"name": "cube", "server": "laptop", "task": sentence})["task"] == sentence
+
+
+@pytest.mark.parametrize("stage, field, value", [("rollout", "duration", "60; id"), ("rollout", "duration", "abc"), ("rollout", "duration", 0),
+                                                 ("rollout", "duration", -5), ("rollout", "duration", True), ("rollout", "duration", 1e9),
+                                                 ("record", "episodes", "3 && id"), ("record", "episodes", 2.5), ("replay", "episode", "$(id)"),
+                                                 ("replay", "episode", -1), ("train", "steps", "10; id"), ("train", "steps", 0)])
+def test_a_number_that_is_not_a_sane_number_is_refused(ui, stage, field, value):
+    request = {"name": "cube", field: value}
+    if stage == "rollout":
+        request["server"] = "laptop"
+    with pytest.raises(ValueError, match=field):
+        ui.arguments(stage, request)
+
+
+def test_numbers_are_rendered_back_as_numbers(ui):
+    assert ui.arguments("rollout", {"name": "cube", "server": "laptop", "duration": "45"})["duration"] == 45
+    assert ui.arguments("rollout", {"name": "cube", "server": "laptop", "duration": 7.5})["duration"] == 7.5
+    assert ui.arguments("record", {"name": "cube", "episodes": 3.0})["episodes"] == 3
+    assert ui.arguments("replay", {"name": "cube", "episode": "0"})["episode"] == 0
+    assert ui.arguments("train", {"name": "cube", "steps": "1000"})["steps"] == 1000
+    assert ui.arguments("train", {"name": "cube"})["steps"] == ""  # the default: the task picks the policy's own
+
+
+@pytest.mark.parametrize("stage", ["record", "replay", "train"])
+@pytest.mark.parametrize("name", ["a b", "-x", "a;b", "a'b", "$(id)", ""])
+def test_every_stage_that_takes_a_dataset_name_checks_it(ui, stage, name):
+    with pytest.raises(ValueError, match="name"):
+        ui.arguments(stage, {"name": name})
+
+
+@pytest.mark.parametrize("field, value", [("private", "true; id"), ("policy", "act; id")])
+def test_the_other_fields_that_reach_a_command_are_checked(ui, field, value):
+    stage = "record" if field == "private" else "train"
+    with pytest.raises(ValueError, match=field):
+        ui.arguments(stage, {"name": "cube", field: value})
+
+
+def test_a_refused_task_is_not_queued(pipeline, monkeypatch):
+    monkeypatch.setenv("HF_USER", "someone")
+    with pytest.raises(ValueError, match="task"):
+        pipeline.call("record", {"name": "cube", "task": "a; b"})
+    assert pipeline.requests.qsize() == 0 and not pipeline.pending
+
+
+def test_the_rollout_button_asks_for_a_server_and_says_where_it_comes_from():
+    panels = json.loads((ROOT / "foxglove/elbo_twin.json").read_text())["configById"]
+    panel = panels["CallService!rollout"]
+    request = json.loads(panel["requestPayload"])
+    assert request["server"] == ""  # without the field the request is refused
+    assert "serve-policy" in panel["buttonTooltip"]
+
+
+def _update_run(tmp_path, start_status):
+    """The `update` task's bash body, with systemctl, git and pixi replaced by stubs that log their calls."""
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    log = tmp_path / "calls"
+    for program in ("systemctl", "git", "pixi"):
+        code = start_status if program == "systemctl" else "0"
+        body = f'echo "{program} $*" >> {log}\n'
+        if program == "systemctl":
+            body += f'[ "$2" = start ] && exit {start_status}\nexit 0\n'
+        else:
+            body += "exit 0\n"
+        (stubs / program).write_text("#!/bin/sh\n" + body)
+        (stubs / program).chmod(0o755)
+    env = {"PATH": f"{stubs}:/usr/bin:/bin", "PIXI_PROJECT_ROOT": str(tmp_path), "HOME": str(tmp_path)}
+    import subprocess
+    result = subprocess.run(["bash", "-c", _task("update")], env=env, capture_output=True, text=True)
+    return result.returncode, log.read_text()
+
+
+def test_update_fails_when_the_final_start_fails(tmp_path):
+    status, calls = _update_run(tmp_path, start_status=1)
+    assert status != 0 and "systemctl --user start elbo-ui" in calls
+
+
+def test_update_succeeds_when_everything_works(tmp_path):
+    status, calls = _update_run(tmp_path, start_status=0)
+    assert status == 0 and "pixi install -e calibrate" in calls

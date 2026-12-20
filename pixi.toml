@@ -121,13 +121,13 @@ cmd = """mkdir -p $HOME/.config/systemd/user \
 description = "Install the Foxglove server as a user service that starts with the computer (run once on the robot computer)"
 
 # Stop the server, pull, install both environments, start the server. A failure on the way still starts the server
-# again (with the code that is there), and the task then ends with an error so the failure is seen.
+# again (with the code that is there), and the task then ends with an error so the failure is seen. That includes a start that fails.
 [feature.arm.tasks.update]
 cmd = """bash -c 'cd "$PIXI_PROJECT_ROOT"
 status=0
 systemctl --user stop elbo-ui
 git pull --ff-only && pixi install -e robot && pixi install -e calibrate || status=1
-systemctl --user start elbo-ui
+systemctl --user start elbo-ui || status=1
 exit $status'"""
 description = "Update the robot computer: stop the server, git pull, install the environments, start the server again"
 

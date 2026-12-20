@@ -245,7 +245,7 @@
       "layout": "vertical",
       "timeoutSeconds": 10,
       "buttonText": "Stop",
-      "buttonTooltip": "Stop the running stage. Support the follower first: its motors switch off",
+      "buttonTooltip": "Stop the running stage. Support the follower first: its motors switch off. After a rollout the follower is holding; Stop lets it go slack",
       "buttonColor": "#c62828"
     },
     "CallService!record": {
@@ -255,7 +255,7 @@
       "layout": "horizontal",
       "timeoutSeconds": 10,
       "buttonText": "Record",
-      "buttonTooltip": "Record episodes into datasets/<name>; an existing dataset is continued",
+      "buttonTooltip": "Record episodes into datasets/<name> and upload them to your Hugging Face account; an existing dataset is continued",
       "buttonColor": "#2e7d32"
     },
     "CallService!replay": {
@@ -265,7 +265,7 @@
       "layout": "horizontal",
       "timeoutSeconds": 10,
       "buttonText": "Replay",
-      "buttonTooltip": "Play one recorded episode back on the follower",
+      "buttonTooltip": "Play one recorded episode back on the follower; the dataset is downloaded from Hugging Face if it is not on this computer",
       "buttonColor": "#2e7d32"
     },
     "CallService!train": {
@@ -275,17 +275,17 @@
       "layout": "horizontal",
       "timeoutSeconds": 10,
       "buttonText": "Train",
-      "buttonTooltip": "Train a policy (act, diffusion or smolvla) on datasets/<name>; the arm is not used",
+      "buttonTooltip": "Train a policy (act, diffusion or smolvla) on your Hugging Face dataset <name>; the arm is not used. Only on a computer that has the train task; on the robot computer run train on the laptop",
       "buttonColor": "#2e7d32"
     },
     "CallService!rollout": {
       "serviceName": "/pipeline/rollout",
-      "requestPayload": "{\n  \"name\": \"elbo_cube\",\n  \"policy\": \"act\",\n  \"duration\": 60\n}",
+      "requestPayload": "{\n  \"name\": \"elbo_cube\",\n  \"policy\": \"act\",\n  \"server\": \"\",\n  \"duration\": 60\n}",
       "editingMode": true,
       "layout": "horizontal",
       "timeoutSeconds": 10,
       "buttonText": "Rollout",
-      "buttonTooltip": "Run the trained policy on the follower for <duration> seconds",
+      "buttonTooltip": "Run the trained policy on the follower for <duration> seconds. First run serve-policy on the laptop and paste the request it prints here (it holds the server). When the rollout ends the follower holds its position; support it, then press Stop",
       "buttonColor": "#2e7d32"
     },
     "CallService!calibrate-follower": {

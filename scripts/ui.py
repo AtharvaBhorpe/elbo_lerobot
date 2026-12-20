@@ -42,7 +42,7 @@ from lerobot_robot_elbo.twin import RELAY_SOCKET, Twin, follower_record_path, lo
 from backup_calibration import backup, calibration_repo, calibration_set
 from datasets_hub import DATASETS, ensure_local, hub_calibration, is_pushed, require_account, upload_stamp
 from robot_state import STAMP, calibration_identity, dataset_calibration, stamp_dataset, versions, video_codec
-from serve_policy import check
+from serve_policy import NAME, check
 
 # stage: does it use the arms. A stage's request fields and their defaults are its pixi task's arguments.
 STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "rollout": True,
@@ -57,6 +57,8 @@ HOLDING = "The rollout ended on its own. The follower is holding its position. S
 FINISHED = "The rollout finished. The follower is holding its position. Support it, then press Stop."
 STOPPED = "Rollout stopped. The follower is holding its position. Support it, then press Stop again."
 MOTORS_ON = "The follower's motors are on. It is holding its position. Support it, then press Stop."
+TASK_TEXT = re.compile(r"[A-Za-z0-9 .,_-]{0,200}")  # the instruction goes between quotes in a shell command
+NUMBERS = {"episodes": (1, 1000, True), "episode": (0, 100000, True), "duration": (1, 3600, False), "steps": (1, 1000000, True)}  # low, high, whole
 SERVER = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")  # a Tailscale address or host name: it reaches the rollout's shell command
 
 
@@ -94,6 +96,23 @@ def require_calibration(arms: dict) -> None:
         sys.exit("No calibration on this computer. Run `pixi run restore-calibration`, or `pixi run calibrate-follower` for a new arm.")
 
 
+def check_name(name: str) -> None:
+    if not NAME.fullmatch(name):
+        raise ValueError(f"Invalid name {name!r}: use letters, digits, '_', '-' and '.', starting with a letter or digit.")
+
+
+def number(field: str, value) -> int | float:
+    """A typed number as a number: a sane size, no booleans, no text that only starts like one."""
+    low, high, whole = NUMBERS[field]
+    try:
+        result = float(value) if not isinstance(value, bool) else None
+    except (TypeError, ValueError):
+        result = None
+    if result is None or not low <= result <= high or (whole and result != int(result)):
+        raise ValueError(f"Invalid {field} {value!r}: give {'a whole ' if whole else 'a '}number from {low} to {high}.")
+    return int(result) if result == int(result) else result
+
+
 def arguments(stage: str, request: dict) -> dict:
     """The pixi task's arguments by name, in the task's order: its defaults, the request, and what the UI decides."""
     values = {item["arg"]: item.get("default") for item in TASKS[stage].get("args", [])}
@@ -107,6 +126,18 @@ def arguments(stage: str, request: dict) -> dict:
         values["resume"] = False  # Pipeline.prepare sets it: a dataset that exists is continued; LeRobot refuses to overwrite one
     if "display" in values:
         values["display"] = False  # no Rerun window: Foxglove is the viewer
+    # Whatever a connected client typed ends up in a shell command: check every field before anything is queued.
+    if "name" in values:
+        check_name(str(values["name"]))
+    if stage == "train" and values["policy"] not in ("act", "diffusion", "smolvla"):
+        raise ValueError(f"Invalid policy {values['policy']!r}: use act, diffusion or smolvla.")
+    if "private" in values and str(values["private"]).lower() not in ("true", "false"):
+        raise ValueError(f"Invalid private {values['private']!r}: use true or false.")
+    if "task" in values and not TASK_TEXT.fullmatch(str(values["task"])):
+        raise ValueError(f"Invalid task {values['task']!r}: use letters, digits, spaces and . , - _ only, at most 200 characters.")
+    for field in NUMBERS.keys() & values.keys():
+        if values[field] != "" or field != "steps":  # steps is empty when the task should pick the policy's own
+            values[field] = number(field, values[field])
     if stage == "rollout":
         check(str(values["name"]), str(values["policy"]))  # act or smolvla, and a name that is one word of the command
         if not SERVER.fullmatch(str(values["server"])):
