@@ -111,6 +111,26 @@ description = "Open the Foxglove desktop app on the live twin with the Elbo layo
 cmd = "python scripts/ui.py"
 description = "Serve the Foxglove layout: the live twin of both arms, and buttons that run teleoperate, record, replay, train and rollout"
 
+# The robot computer starts the Foxglove server by itself: a systemd user unit (needs lingering, see the README).
+# Running this twice is safe: the unit is copied over, systemd reads it again, enable does nothing the second time.
+[feature.arm.tasks.install-service]
+cmd = """mkdir -p $HOME/.config/systemd/user \
+  && cp deploy/elbo-ui.service $HOME/.config/systemd/user/elbo-ui.service \
+  && systemctl --user daemon-reload \
+  && systemctl --user enable --now elbo-ui"""
+description = "Install the Foxglove server as a user service that starts with the computer (run once on the robot computer)"
+
+# Stop the server, pull, install both environments, start the server. A failure on the way still starts the server
+# again (with the code that is there), and the task then ends with an error so the failure is seen.
+[feature.arm.tasks.update]
+cmd = """bash -c 'cd "$PIXI_PROJECT_ROOT"
+status=0
+systemctl --user stop elbo-ui
+git pull --ff-only && pixi install -e robot && pixi install -e calibrate || status=1
+systemctl --user start elbo-ui
+exit $status'"""
+description = "Update the robot computer: stop the server, git pull, install the environments, start the server again"
+
 [feature.arm.tasks.teleoperate]
 depends-on = ["_follower-calibration", "_camera-setup"]
 cmd = """lerobot-teleoperate \

@@ -1,0 +1,13 @@
+# The robot computer's Foxglove server: starts with the computer, restarts if it fails.
+# It listens on the address ELBO_UI_HOST names in local.env, and while idle it never writes to a motor.
+[Unit]
+Description=Elbo Foxglove server (twin and buttons)
+
+[Service]
+WorkingDirectory=%h/Projects/elbo_lerobot
+ExecStart=%h/.pixi/bin/pixi run -e robot ui
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

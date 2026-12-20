@@ -81,6 +81,18 @@ It opens the layout **Elbo twin** from your Foxglove account. Import `foxglove/e
 
 Every task also works from a terminal as below, without `ui` running; it then serves the 3D view itself. Stop `ui` before running a task in a terminal, because both need the arms' ports.
 
+### On the robot computer
+
+On the computer the arm is plugged into, the server can start with the computer, so nobody has to log in. Install it once:
+
+```bash
+pixi run -e robot install-service
+```
+
+- **Update:** `pixi run -e robot update` stops the server, pulls this repository (`git pull --ff-only`), installs the `robot` and `calibrate` environments, and starts the server again. If the pull or an install fails, the server still starts again with the code that is there, and the task ends with an error.
+- **Log:** `journalctl --user -u elbo-ui -f`
+- **Lingering:** a user service only starts at boot if the user is allowed to linger. Check with `loginctl show-user $USER -p Linger`; it must read `Linger=yes`. If it reads `no`, an administrator runs `sudo loginctl enable-linger $USER`.
+
 ## 3. Teleoperate
 
 Put both arms in the same pose first. When teleoperation starts, the follower moves to the leader's pose at once.
