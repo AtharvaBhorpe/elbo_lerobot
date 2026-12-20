@@ -38,12 +38,15 @@ from foxglove.websocket import Capability, Service
 from lerobot_robot_elbo import elbo_bus
 from lerobot_robot_elbo.twin import RELAY_SOCKET, Twin, follower_record_path, load_record, ticks_to_radians
 from backup_calibration import backup
-from robot_state import calibration_identity, versions
+from datasets_hub import DATASETS, ensure_local, is_pushed, require_account, upload_stamp
+from robot_state import STAMP, calibration_identity, dataset_calibration, stamp_dataset, versions
 
 # stage: does it use the arms. A stage's request fields and their defaults are its pixi task's arguments.
 STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "rollout": True,
           "calibrate-follower": True, "calibrate-leader": True, "align-leader": True}
 CALIBRATES = {"calibrate-follower": "follower", "calibrate-leader": "leader"}  # stage: the arm whose new calibration is backed up
+NEEDS_ACCOUNT = {"record", "replay", "rollout", "train"}  # stages whose task names $HF_USER
+PREPARED = {"record", "replay", "rollout"}  # stages that look at a dataset before they start (see Pipeline.prepare)
 PROMPT_WAIT = 0.3  # seconds of silence after which an unfinished line (a question from `input()`) is shown
 
 
@@ -90,8 +93,8 @@ def arguments(stage: str, request: dict) -> dict:
     values.update(request)
     if missing := [name for name, value in values.items() if value is None]:
         raise ValueError(f"{stage} needs {missing}")
-    if "resume" in values:  # a dataset that exists is continued; LeRobot refuses to overwrite one
-        values["resume"] = Path("datasets", str(values["name"])).is_dir()
+    if "resume" in values:
+        values["resume"] = False  # Pipeline.prepare sets it: a dataset that exists is continued; LeRobot refuses to overwrite one
     if "display" in values:
         values["display"] = False  # no Rerun window: Foxglove is the viewer
     return values
@@ -127,6 +130,8 @@ class Pipeline:
         self.pending, self.requested = False, ""  # a start was accepted and its stage is not running yet
         self.start_lock = threading.Lock()
         self.version = versions(Path(__file__).parents[1])
+        self.pushed: dict[str, bool] = {}  # dataset name: is it fully on Hugging Face; the status reads this, it never asks the network
+        self.refresh_pushed()
         threading.Thread(target=self.relay, daemon=True).start()
 
     # --- services: called on the server's thread, so they only check and queue ---
@@ -139,6 +144,8 @@ class Pipeline:
             def handler(request) -> bytes:
                 if stage not in environment_tasks(os.environ.get("PIXI_ENVIRONMENT_NAME", "default")):
                     raise RuntimeError(f"{stage} is not available on this computer.")
+                if stage in NEEDS_ACCOUNT:
+                    require_account()
                 fields = json.loads(request.payload or b"{}")
                 if stage in CALIBRATES and fields.pop("confirm", None) != "RECALIBRATE":
                     raise RuntimeError(f"Recalibrating the {CALIBRATES[stage]} makes datasets and policies recorded with the current calibration "
@@ -150,7 +157,10 @@ class Pipeline:
                     if self.pending:
                         raise RuntimeError(f"{self.requested} is starting.")
                     self.pending, self.requested = True, stage
-                    self.requests.put((stage, values))
+                    if stage in PREPARED:  # a download can take minutes: not on the server's thread
+                        threading.Thread(target=self.prepare, args=(stage, values), daemon=True).start()
+                    else:
+                        self.requests.put((stage, values))
                 return reply(" ".join(command(stage, values)))
             return handler
 
@@ -181,6 +191,58 @@ class Pipeline:
         return {**{stage: start(stage) for stage in STAGES}, **{name: key(name) for name in RECORD_KEYS}, "answer": answer, "stop": stop}
 
     # --- a stage: one pixi task in its own terminal ---
+
+    def prepare(self, stage: str, values: dict) -> None:
+        """Get the stage's dataset onto this computer and warn about a calibration change, then queue the stage. Runs in its own thread."""
+        try:
+            name = values["name"]
+            if stage in ("record", "replay"):
+                if not Path(DATASETS, name).is_dir():
+                    self.say(f"Downloading {name} from Hugging Face...")
+                found = ensure_local(name)
+                if stage == "replay" and not found:
+                    raise RuntimeError(f"There is no dataset {name} here or on Hugging Face.")
+                if stage == "record":
+                    values["resume"] = found  # an existing dataset is continued
+            if warning := self.calibration_warning(name):
+                self.say(warning, LogLevel.Warning)
+        except Exception as error:
+            self.say(f"{stage} did not start: {error}", LogLevel.Error)
+            self.pending = False
+            return
+        self.requests.put((stage, values))
+
+    def calibration_warning(self, name: str) -> str | None:
+        """A sentence when the dataset was recorded with another calibration than the follower has now. No stamp, no warning."""
+        old = dataset_calibration(Path(DATASETS, name))
+        try:
+            new = calibration_identity(ARMS["follower"][1])["id"]
+        except (OSError, ValueError, KeyError):
+            return None
+        if old and old != new:
+            return f"{name} was recorded with calibration {old}; the follower now has {new}. Motion may be offset."
+
+    def stamp(self, name: str) -> None:
+        """Note the follower's calibration in a dataset that was just recorded, and add the note to its Hugging Face repository."""
+        root = Path(DATASETS, name)
+        try:
+            if not (root / "meta/info.json").is_file() or (root / STAMP).exists():  # nothing was saved, or the dataset keeps its stamp
+                return
+            stamp_dataset(root, calibration_identity(ARMS["follower"][1])["id"])
+        except (OSError, ValueError, KeyError) as error:
+            self.say(f"{name} was not stamped with the follower's calibration: {error}", LogLevel.Warning)
+            return
+        try:
+            upload_stamp(name)
+        except Exception as error:  # LeRobot uploaded the dataset; only the note is missing there
+            self.say(f"The calibration stamp of {name} is saved here but not on Hugging Face: {error}", LogLevel.Warning)
+
+    def refresh_pushed(self) -> None:
+        """Ask the Hub, in the background, which local datasets are fully uploaded."""
+        def work():
+            self.pushed = {info.parts[1]: is_pushed(info.parts[1]) for info in Path(DATASETS).glob("*/meta/info.json")}
+        self.refresher = threading.Thread(target=work, daemon=True)
+        self.refresher.start()
 
     def run(self, stage: str, values: dict) -> None:
         argv = command(stage, values)
@@ -223,8 +285,11 @@ class Pipeline:
         try:
             if stage in CALIBRATES and not code:
                 self.back_up(CALIBRATES[stage])
+            if stage == "record" and not code:
+                self.stamp(self.replaying[0])
         finally:
             self.stage = None  # the main loop takes the arms back
+            self.refresh_pushed()
 
     def back_up(self, arm: str) -> None:
         """Copy the new calibration to the private repository; a failure is logged and leaves it saved on this computer only."""
@@ -318,7 +383,7 @@ class Pipeline:
     def status_message(self) -> dict:
         datasets = {}
         for info in Path("datasets").glob("*/meta/info.json"):
-            datasets[info.parts[1]] = json.loads(info.read_text()).get("total_episodes")
+            datasets[info.parts[1]] = {"episodes": json.loads(info.read_text()).get("total_episodes"), "pushed": self.pushed.get(info.parts[1], False)}
         record = ARMS["follower"][1]
         try:
             identity = calibration_identity(record)
@@ -328,7 +393,7 @@ class Pipeline:
             "stage": self.stage or "idle",
             "seconds": round(time.time() - self.started) if self.stage else 0,
             "last_line": self.last_line,
-            "datasets": datasets,  # name: episodes
+            "datasets": datasets,  # name: {episodes, pushed}
             "trained": sorted(path.parts[2] for path in Path("outputs/train").glob("*/checkpoints/last")),
             "version": self.version,
             "calibration": identity,

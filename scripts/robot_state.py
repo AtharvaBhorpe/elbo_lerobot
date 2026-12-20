@@ -46,3 +46,22 @@ def versions(workspace: Path) -> dict[str, str]:
     except OSError:  # no git binary
         described = ""
     return {"elbo_lerobot": described or "unknown", "elbo": elbo_version()}
+
+
+STAMP = "meta/elbo_calibration.json"
+
+
+def stamp_dataset(root: Path, identity: str) -> None:
+    """Note which follower calibration a dataset was recorded with. Written once: a dataset keeps its first stamp."""
+    stamp = root / STAMP
+    if not stamp.exists():
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(json.dumps({"follower": identity}))
+
+
+def dataset_calibration(root: Path) -> str | None:
+    """The follower calibration id a dataset was stamped with, or None if it has no (readable) stamp."""
+    try:
+        return json.loads((root / STAMP).read_text())["follower"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None

@@ -137,9 +137,8 @@ def test_button_requests_become_pixi_commands(ui, monkeypatch, tmp_path):
 
     monkeypatch.chdir(tmp_path)
     assert argv("record", {"name": "cube", "episodes": 3}) == [
-        "record", "Pick up the cube and place it in the bin", "cube", "3", "false", "false"]
-    (tmp_path / "datasets/cube").mkdir(parents=True)  # an existing dataset is continued
-    assert argv("record", {"name": "cube"})[-2:] == ["true", "false"]
+        "record", "Pick up the cube and place it in the bin", "cube", "3", "false", "false", "false"]
+    assert argv("record", {"name": "cube", "private": "true"})[-1] == "true"
     assert argv("train", {"name": "cube"}) == ["train", "cube", "act", ""]
     assert argv("teleoperate", {}) == ["teleoperate"]
     with pytest.raises(ValueError, match="nme"):

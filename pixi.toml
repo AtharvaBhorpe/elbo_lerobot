@@ -148,7 +148,8 @@ cmd = """lerobot-teleoperate \
   --display_data=true"""
 description = "Teleoperate with the camera, also shown in the Rerun viewer"
 
-# Datasets stay local under datasets/<name> (not pushed to the Hub). Keys while recording:
+# Datasets are recorded into datasets/<name> and uploaded to $HF_USER/<name> on Hugging Face (set HF_USER in local.env, log in with
+# `hf auth login`). `free-space` deletes the local copy once the upload is confirmed. Keys while recording:
 # right arrow / n = next, left arrow / r = re-record, Esc / q = stop.
 # resume=true appends `episodes` more episodes to an existing dataset; resume=false refuses to overwrite one.
 [feature.arm.tasks.record]
@@ -158,6 +159,7 @@ args = [
   { arg = "episodes", default = "5" },
   { arg = "resume", default = "false" },
   { arg = "display", default = "true" },  # the Rerun window; the Foxglove buttons turn it off
+  { arg = "private", default = "false" },  # a private dataset repository
 ]
 depends-on = ["_follower-calibration", "_camera-setup"]
 cmd = """lerobot-record \
@@ -165,11 +167,17 @@ cmd = """lerobot-record \
   "--robot.cameras=$ELBO_CAMERAS" \
   --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=calibration \
   --display_data={{ display }} \
-  --dataset.repo_id=local/{{ name }} --dataset.root=datasets/{{ name }} \
+  --dataset.repo_id=$HF_USER/{{ name }} --dataset.root=datasets/{{ name }} \
   --dataset.single_task='{{ task }}' --dataset.num_episodes={{ episodes }} --resume={{ resume }} \
   --dataset.episode_time_s=30 --dataset.reset_time_s=15 \
-  --dataset.push_to_hub=false --dataset.streaming_encoding=true"""
-description = "Record teleop episodes with the camera into datasets/<name> (args: task, name, episodes, resume)"
+  --dataset.push_to_hub=true --dataset.private={{ private }} \
+  --dataset.streaming_encoding=false --dataset.rgb_encoder.vcodec=h264"""
+description = "Record teleop episodes with the camera into datasets/<name> and upload them (args: task, name, episodes, resume, display, private)"
+
+[feature.arm.tasks.free-space]
+args = [{ arg = "name" }]
+cmd = "python scripts/datasets_hub.py free {{ name }}"
+description = "Delete the local copy of a dataset, only if it is fully on Hugging Face (arg: name)"
 
 [feature.arm.tasks.replay]
 args = [{ arg = "name", default = "elbo_test" }, { arg = "episode", default = "0" }]
@@ -177,8 +185,8 @@ depends-on = ["_follower-calibration", "_camera-setup"]
 cmd = """lerobot-replay \
   --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
   "--robot.cameras=$ELBO_CAMERAS" \
-  --dataset.repo_id=local/{{ name }} --dataset.root=datasets/{{ name }} --dataset.episode={{ episode }}"""
-description = "Replay one recorded episode on the follower"
+  --dataset.repo_id=$HF_USER/{{ name }} --dataset.root=datasets/{{ name }} --dataset.episode={{ episode }}"""
+description = "Replay one recorded episode on the follower; the dataset is pulled from Hugging Face if it is not here"
 
 # One task per policy type; checkpoints land in outputs/train/<policy>_<name>. Batch sizes are the ones
 # that fit the RTX 5060 (8 GB) in so_arm_lerobot: act 8 (~4h for 50k steps), diffusion 8 at 240x320, smolvla 16.
@@ -187,7 +195,7 @@ description = "Replay one recorded episode on the follower"
 [feature.gpu.tasks.train]
 args = [{ arg = "name" }, { arg = "policy", default = "act" }, { arg = "steps", default = "" }]
 cmd = """lerobot-train \
-  --dataset.repo_id=local/{{ name }} --dataset.root=datasets/{{ name }} \
+  --dataset.repo_id=$HF_USER/{{ name }} \
 {% if policy == 'smolvla' %}\
   --policy.path=lerobot/smolvla_base \
   --rename_map='{"observation.images.wrist": "observation.images.camera1"}' \
@@ -202,7 +210,7 @@ cmd = """lerobot-train \
   --policy.device=cuda --policy.push_to_hub=false \
   --output_dir=outputs/train/{{ policy }}_{{ name }} --job_name={{ policy }}_{{ name }} \
   --trackio.enable=true --trackio.project=elbo_lerobot"""
-description = "Train a policy on datasets/<name> (args: name, policy=act|diffusion|smolvla, steps)"
+description = "Train a policy on the Hugging Face dataset $HF_USER/<name> (args: name, policy=act|diffusion|smolvla, steps)"
 
 [feature.gpu.tasks.train-resume]
 args = [{ arg = "name" }, { arg = "policy", default = "act" }]

@@ -1,0 +1,93 @@
+"""Datasets and Hugging Face: pull one back, check that it is fully uploaded, delete the local copy.
+
+Imports no LeRobot, so it works in every pixi environment. A dataset's name is also its folder name, so every function
+checks it before it touches anything.
+
+Usage: python scripts/datasets_hub.py free <name>
+"""
+
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+from huggingface_hub import hf_hub_download, snapshot_download, upload_file
+from huggingface_hub.errors import RepositoryNotFoundError
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+STAMP = "meta/elbo_calibration.json"
+DATASETS = Path("datasets")
+
+
+def check_name(name: str) -> None:
+    if not NAME.fullmatch(name) or name in (".", ".."):
+        raise ValueError(f"Invalid dataset name {name!r}: use letters, digits, '_', '-' and '.', starting with a letter or digit.")
+
+
+def require_account() -> None:
+    if not os.environ.get("HF_USER"):
+        raise RuntimeError("Set HF_USER in local.env.")
+
+
+def repo_id(name: str) -> str:
+    check_name(name)
+    require_account()
+    return f"{os.environ['HF_USER']}/{name}"
+
+
+def ensure_local(name: str, root: Path = DATASETS) -> bool:
+    """True if `root/name` exists or was downloaded; False if there is no such dataset on the Hub.
+
+    A download that fails or is interrupted leaves nothing behind, so the next call does not take half a dataset for a whole one.
+    """
+    repo = repo_id(name)
+    folder = root / name
+    if folder.is_dir():
+        return True
+    try:
+        snapshot_download(repo, repo_type="dataset", local_dir=folder)
+    except RepositoryNotFoundError:
+        shutil.rmtree(folder, ignore_errors=True)
+        return False
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return True
+
+
+def is_pushed(name: str, root: Path = DATASETS) -> bool:
+    """True when the Hub's current meta/info.json has the same total_episodes as the local one. False on any error; never raises."""
+    try:
+        repo = repo_id(name)
+        local = json.loads((root / name / "meta/info.json").read_text())["total_episodes"]
+        with tempfile.TemporaryDirectory() as scratch:  # a fresh copy, not one from the cache
+            remote = hf_hub_download(repo_id=repo, filename="meta/info.json", repo_type="dataset", local_dir=scratch, force_download=True)
+            return local == json.loads(Path(remote).read_text())["total_episodes"]
+    except Exception:
+        return False
+
+
+def free(name: str, root: Path = DATASETS) -> None:
+    """Delete the local copy, but only once the Hub holds as many episodes."""
+    check_name(name)
+    if not is_pushed(name, root):
+        raise RuntimeError(f"{name} is not fully on Hugging Face; nothing was deleted")
+    shutil.rmtree(root / name)
+
+
+def upload_stamp(name: str, root: Path = DATASETS) -> None:
+    """Add the calibration stamp to the dataset's repository (LeRobot uploaded the dataset before the stamp existed)."""
+    upload_file(path_or_fileobj=root / name / STAMP, path_in_repo=STAMP, repo_id=repo_id(name), repo_type="dataset")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "free":
+        sys.exit(__doc__)
+    try:
+        free(sys.argv[2])
+    except (RuntimeError, ValueError) as error:
+        sys.exit(str(error))
+    print(f"Deleted datasets/{sys.argv[2]}; it is on Hugging Face.")

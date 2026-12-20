@@ -81,13 +81,13 @@ class PipelineHandle:
         handler = self.pipeline.handlers()[name]
         return json.loads(handler(SimpleNamespace(payload=json.dumps(request).encode())))
 
-    def run_fake(self, stage: str, child: list[str], timeout: float = 5) -> None:
+    def run_fake(self, stage: str, child: list[str], timeout: float = 5, values: dict | None = None) -> None:
         """Run `child` in place of the stage's pixi command, as the main loop would; returns once the stage runs."""
         self.monkeypatch.setattr(self.ui, "command", lambda stage, values: child)
         self.pipeline.pending = True
         with warnings.catch_warnings():  # the server forks a stage from a threaded process, as it does in use
             warnings.simplefilter("ignore", DeprecationWarning)
-            self.pipeline.run(stage, {})
+            self.pipeline.run(stage, values or {})
         assert wait_until(lambda: self.pipeline.stage == stage, timeout)
 
     def wait_idle(self, timeout: float = 10) -> None:
@@ -120,9 +120,12 @@ def pipeline(ui, fake_bus, monkeypatch, tmp_path):
     monkeypatch.setattr(ui.foxglove, "start_server", lambda **options: server_options.update(options) or SimpleNamespace(stop=lambda: None))
     monkeypatch.setattr(ui.cv2, "VideoCapture", FakeCamera)
     monkeypatch.setenv("ELBO_WRIST_CAM", "/dev/null")
+    monkeypatch.setenv("HF_USER", "someone")
+    monkeypatch.setattr(ui, "is_pushed", lambda name: False)  # no test asks the Hub
     monkeypatch.delenv("ELBO_SET", raising=False)  # a calibrate stage in a test must not back up into the developer's repository
     handle = PipelineHandle(ui, ui.Pipeline(), monkeypatch)
     handle.server_options = server_options
+    handle.refresher.join()  # the first look at the datasets must not land in the middle of a test
     # the relay thread reads ui.RELAY_SOCKET when it first runs: wait for it, or it may bind the real socket after this test ends
     assert wait_until(lambda: (tmp_path / "relay.sock").exists(), 5), "the relay did not start"
     yield handle
