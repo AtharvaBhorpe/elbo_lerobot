@@ -2,10 +2,12 @@
 
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
 import threading
+import time
 import tomllib
 from pathlib import Path
 
@@ -478,16 +480,110 @@ def test_nothing_reaches_a_stage_during_its_backup(pipeline, ui, monkeypatch, ba
 
 
 def test_answer_and_stop_are_refused_once_a_stage_has_ended(pipeline):
-    pipeline.run_fake("train", child=["true"])
+    pipeline.run_fake("calibrate-leader", child=["true"])
     pipeline.wait_idle()
     for name in ("answer", "stop"):
         with pytest.raises(RuntimeError, match="Nothing is running"):
             pipeline.call(name, {"text": "y"})
-    pipeline.pipeline.stage = "train"  # the window after the terminal closed and before the stage is cleared
+    pipeline.pipeline.stage = "calibrate-leader"  # the window after the terminal closed and before the stage is cleared
     for name in ("answer", "stop"):
-        with pytest.raises(RuntimeError, match="Nothing is running"):
+        with pytest.raises(RuntimeError, match="Nothing is running|has already ended"):
             pipeline.call(name, {"text": "y"})
     pipeline.pipeline.stage = None
+
+
+@pytest.mark.parametrize("stage", ["teleoperate", "record", "train", "align-leader"])
+def test_answer_goes_only_to_a_calibration(pipeline, datasets, stage):
+    pipeline.run_fake(stage, child=["sleep", "5"], values={"name": "cube"})
+    with pytest.raises(RuntimeError, match=f"only to a calibration.*{stage} is running"):
+        pipeline.call("answer", {"text": "y"})
+
+
+@pytest.mark.parametrize("request_fields, message", [({}, 'Send {"text": '), ({"txt": "y"}, 'Send {"text": '), ({"text": 5}, 'Send {"text": '),
+                                                     ({"text": "x" * 101}, "at most 100"), ({"text": "a\nb"}, "printable"),
+                                                     ({"text": "\x03"}, "printable"), ({"text": "\x1b[A"}, "printable")])
+def test_an_answer_that_is_not_short_printable_text_is_refused(pipeline, request_fields, message):
+    pipeline.run_fake("calibrate-follower", child=["sh", "-c", "read line; echo got:$line"])
+    with pytest.raises(RuntimeError, match=re.escape(message)):
+        pipeline.call("answer", request_fields)
+    pipeline.call("answer", {"text": "x" * 100})
+    assert pipeline.wait_for_log("got:" + "x" * 100)
+    pipeline.wait_idle()
+
+
+def test_an_answer_to_a_stage_that_is_not_reading_is_refused_and_never_blocks(pipeline):
+    pipeline.run_fake("calibrate-follower", child=["sleep", "10"])  # never reads its terminal
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="not reading"):
+        for _ in range(2000):  # the terminal's input buffer fills after a few hundred answers
+            pipeline.call("answer", {"text": "x" * 100})
+    assert time.monotonic() - started < 5
+    assert pipeline.call("stop", {}) == {"message": "Interrupted calibrate-follower"}  # Stop is not held up by a stuck write
+    pipeline.wait_idle()
+
+
+# --- Stop: Ctrl-C, then SIGTERM, then SIGKILL ---
+
+# printf, so the logged command line does not contain the words a test waits for
+TRAPS = "trap 'printf \"got %s\\n\" INT' INT; trap 'printf \"got %s\\n\" TERM' TERM; printf 'trap %s\\n' set; while :; do sleep 0.05; done"
+
+
+@pytest.fixture
+def quick_escalation(ui, monkeypatch):
+    monkeypatch.setattr(ui, "ESCALATE_AFTER", 0.3)
+
+
+def test_stop_escalates_from_ctrl_c_to_sigterm_to_sigkill(pipeline, quick_escalation):
+    pipeline.run_fake("train", child=["sh", "-c", TRAPS])
+    assert pipeline.wait_for_log("trap set")
+    assert pipeline.call("stop", {}) == {"message": "Interrupted train"}
+    assert pipeline.wait_for_log("got INT")
+    assert "just told to stop" in pipeline.call("stop", {})["message"]  # too soon: nothing more is sent
+    time.sleep(0.4)
+    assert not any("got TERM" in line for line in pipeline.lines)
+    assert "SIGTERM" in pipeline.call("stop", {})["message"]
+    assert pipeline.wait_for_log("got TERM")
+    time.sleep(0.4)
+    assert "Killed train" in pipeline.call("stop", {})["message"]
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log("train ended with exit code -9")
+
+
+def test_stop_while_recording_finishes_then_escalates(pipeline, datasets, quick_escalation):
+    pipeline.run_fake("record", child=["sh", "-c", TRAPS], values={"name": "cube"})
+    assert pipeline.wait_for_log("trap set")
+    assert pipeline.call("stop", {}) == {"message": "Finishing the recording. Press Stop again to interrupt it."}
+    assert "just told to stop" in pipeline.call("stop", {})["message"]
+    time.sleep(0.4)
+    assert pipeline.call("stop", {}) == {"message": "Interrupted record"}
+    assert pipeline.wait_for_log("got INT")
+    time.sleep(0.4)
+    assert "SIGTERM" in pipeline.call("stop", {})["message"]
+    assert pipeline.wait_for_log("got TERM")
+    time.sleep(0.4)
+    assert "Killed record" in pipeline.call("stop", {})["message"]
+    pipeline.wait_idle()
+
+
+def test_a_rollout_killed_by_stop_reports_the_powered_follower(pipeline, powered, fake_bus, quick_escalation):
+    pipeline.run_fake("rollout", child=["sh", "-c", "trap '' INT TERM; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
+    assert pipeline.wait_for_log("trap set")
+    assert pipeline.call("stop", {}) == {"message": STOPPING}
+    for _ in range(2):
+        time.sleep(0.4)
+        pipeline.call("stop", {})
+    pipeline.wait_idle()
+    assert pipeline.holding and pipeline.wait_for_log(STOPPED) and not set(fake_bus.calls) & WRITES
+
+
+def test_the_escalation_starts_again_with_the_next_stage(pipeline, quick_escalation):
+    pipeline.run_fake("train", child=["sh", "-c", "trap 'exit 0' INT; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
+    assert pipeline.wait_for_log("trap set")
+    pipeline.call("stop", {}); pipeline.wait_idle()
+    pipeline.run_fake("train", child=["sh", "-c", "trap 'exit 0' INT; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
+    assert wait_until(lambda: sum("trap set" in line for line in pipeline.lines) == 2, 5)
+    assert pipeline.call("stop", {}) == {"message": "Interrupted train"}
+    pipeline.wait_idle()
 
 
 def test_a_dataset_recorded_with_another_codec_is_not_continued(pipeline, ui, monkeypatch, datasets):

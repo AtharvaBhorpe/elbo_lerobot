@@ -141,5 +141,8 @@ def pipeline(ui, fake_bus, monkeypatch, tmp_path):
     assert wait_until(lambda: (tmp_path / "relay.sock").exists(), 5), "the relay did not start"
     yield handle
     if handle.stage:  # a test that left a stage running
-        os.killpg(handle.pid, signal.SIGKILL)
+        try:
+            os.killpg(handle.pid, signal.SIGKILL)
+        except (ProcessLookupError, TypeError):  # it has just ended: its bookkeeping is running
+            pass
         handle.wait_idle()

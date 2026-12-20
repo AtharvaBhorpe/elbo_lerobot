@@ -49,6 +49,9 @@ from serve_policy import NAME, check
 STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "rollout": True,
           "calibrate-follower": True, "calibrate-leader": True, "align-leader": True}
 CALIBRATES = {"calibrate-follower": "follower", "calibrate-leader": "leader"}  # stage: the arm whose new calibration is backed up
+ANSWERED = set(CALIBRATES)  # the stages that ask questions (the calibrator's input()); align-leader asks none
+ANSWER_LENGTH = 100  # characters of one answer; the server adds the newline
+ESCALATE_AFTER = 2.0  # seconds after one stop signal before another Stop sends a harder one
 NEEDS_ACCOUNT = {"record", "replay", "rollout", "train"}  # stages whose task names $HF_USER
 PREPARED = {"record", "replay", "rollout"}  # stages that look at a dataset before they start (see Pipeline.prepare)
 UPLOAD_TIMEOUT = 60  # seconds the upload of a calibration stamp may take
@@ -190,6 +193,8 @@ class Pipeline:
         self.pending, self.requested = False, ""  # a start was accepted and its stage is not running yet
         self.start_lock = threading.Lock()
         self.terminal_lock = threading.Lock()  # a write or a signal to the stage, against the stage's terminal closing
+        self.stop_lock = threading.Lock()
+        self.stop_steps, self.signalled_at = 0, 0.0  # how far Stop has gone with the running stage, and when it last did
         self.backing_up = False  # the calibration stage has ended; its backup is running
         self.network = ""  # the name of a dataset while it is looked for or downloaded before a stage, or its stamp is uploaded after one
         self.network_refusal = ""
@@ -246,9 +251,23 @@ class Pipeline:
 
         def answer(request) -> bytes:
             self.check_not_backing_up()
-            if not self.stage:
+            stage = self.stage
+            if not stage:
                 raise RuntimeError("Nothing is running.")
-            self.to_stage(json.loads(request.payload or b"{}")["text"].encode() + b"\n")
+            if stage not in ANSWERED:
+                raise RuntimeError(f"Answers go only to a calibration (Recalibrate follower or leader); {stage} is running.")
+            try:
+                fields = json.loads(request.payload or b"{}")
+            except ValueError:
+                fields = None
+            text = fields.get("text") if isinstance(fields, dict) else None
+            if not isinstance(text, str):
+                raise RuntimeError('Send {"text": "<your answer>"}.')
+            if len(text) > ANSWER_LENGTH:
+                raise RuntimeError(f"An answer is at most {ANSWER_LENGTH} characters.")
+            if not text.isprintable():
+                raise RuntimeError("An answer is printable text only: no line breaks or control keys.")
+            self.to_stage(text.encode() + b"\n")
             return reply("Sent")
 
         def stop(request) -> bytes:
@@ -259,12 +278,29 @@ class Pipeline:
                 return reply(HOLD_STOP)
             if not stage:
                 raise RuntimeError("Nothing is running.")
-            if stage == "record" and not self.stopping:  # "q" lets LeRobot save the episode and finish the dataset
-                self.stopping = True
-                self.to_stage(b"q")
-                return reply("Finishing the recording. Press Stop again to interrupt it.")
-            self.interrupt()
-            return reply(STOPPING if stage in ("rollout", "replay") else f"Interrupted {stage}")
+            with self.stop_lock:  # two presses at once count as one
+                if self.stop_steps and time.monotonic() - self.signalled_at < ESCALATE_AFTER:
+                    return reply(f"{stage} was just told to stop. If it does not end, wait {ESCALATE_AFTER:g} seconds "
+                                 f"and press Stop once more to end it harder.")
+                steps = ["finish", "interrupt", "terminate", "kill"] if stage == "record" else ["interrupt", "terminate", "kill"]
+                step = steps[min(self.stop_steps, len(steps) - 1)]
+                if step == "finish":  # "q" lets LeRobot save the episode and finish the dataset
+                    self.stopping = True
+                    self.to_stage(b"q")
+                else:
+                    try:
+                        self.interrupt(*{"interrupt": (signal.SIGINT,), "terminate": (signal.SIGCONT, signal.SIGTERM),
+                                         "kill": (signal.SIGKILL,)}[step])
+                    except ProcessLookupError:  # its processes are gone; the reader is about to reap it
+                        raise RuntimeError(f"{stage} has already ended.") from None
+                self.stop_steps += 1
+                self.signalled_at = time.monotonic()
+            held = " If the follower's motors stay on it holds its position: support it, then press Release."
+            return reply({"finish": "Finishing the recording. Press Stop again to interrupt it.",
+                          "interrupt": STOPPING if stage in ("rollout", "replay") else f"Interrupted {stage}",
+                          "terminate": f"{stage} did not end on Ctrl-C: sent it SIGTERM. If it does not end, press Stop once more to kill it."
+                                       + (held if STAGES[stage] else ""),
+                          "kill": f"Killed {stage}." + (held if STAGES[stage] else "")}[step])
 
         def release(request) -> bytes:
             """Let the follower go slack: only while it is holding and no stage runs. The person supports it first."""
@@ -284,19 +320,29 @@ class Pipeline:
             raise RuntimeError(self.network_refusal)
 
     def to_stage(self, data: bytes) -> None:
-        """Write to the running stage's terminal; refused once the stage has ended (its terminal is closed and its number may be reused)."""
+        """Write to the running stage's terminal; refused once the stage has ended (its terminal is closed and its number may be reused).
+
+        The terminal is non-blocking: a stage that does not read its input gets a refusal, never a write that holds the lock Stop needs.
+        """
         with self.terminal_lock:
             if self.terminal is None:
                 raise RuntimeError("Nothing is running.")
-            os.write(self.terminal, data)
+            try:
+                written = os.write(self.terminal, data)
+            except BlockingIOError:
+                written = 0
+            if written < len(data):
+                raise RuntimeError(f"{self.stage} is not reading its input" + (": only part of it was sent." if written else "; nothing was sent."))
 
-    def interrupt(self) -> None:
-        """Ctrl-C to the running stage; refused once the stage has ended (its process is reaped). Marks the stage as stopped by a person."""
+    def interrupt(self, *signals: int) -> None:
+        """Signal the running stage's process group (Ctrl-C by default); refused once the stage has ended (its process is reaped).
+        Marks the stage as stopped by a person."""
         with self.terminal_lock:
             if self.pid is None:
                 raise RuntimeError("Nothing is running.")
             self.stopping = True
-            os.killpg(self.pid, signal.SIGINT)
+            for number in signals or (signal.SIGINT,):
+                os.killpg(self.pid, number)
 
     # --- a stage: one pixi task in its own terminal ---
 
@@ -398,6 +444,8 @@ class Pipeline:
                 os.write(2, f"{argv[0]} did not start: {error}\n".encode())
             finally:
                 os._exit(127)
+        os.set_blocking(self.terminal, False)  # see to_stage and read_output
+        self.stop_steps, self.signalled_at = 0, 0.0
         self.started, self.stopping, self.stage = time.time(), False, stage
         self.pending = False
         threading.Thread(target=self.read_output, args=(stage,), daemon=True).start()
@@ -405,12 +453,16 @@ class Pipeline:
     def read_output(self, stage: str) -> None:
         pending = b""
         while True:
-            if pending and not select.select([self.terminal], [], [], PROMPT_WAIT)[0]:
+            if not select.select([self.terminal], [], [], PROMPT_WAIT if pending else 1)[0]:
+                if not pending:
+                    continue
                 lines, data = [pending], b"-"  # a question waits for its answer: show it now
                 pending = b""
             else:
                 try:
                     data = os.read(self.terminal, 65536)
+                except BlockingIOError:  # the terminal is non-blocking (see to_stage): nothing after all
+                    continue
                 except OSError:  # the stage closed its terminal
                     data = b""
                 *lines, pending = (pending + data).replace(b"\r", b"\n").split(b"\n")
