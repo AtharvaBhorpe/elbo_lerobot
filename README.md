@@ -15,16 +15,31 @@ This workspace stands alone: the calibrator and the arm's model come from the [e
 | Environment | For | Holds |
 | --- | --- | --- |
 | `robot` | The Raspberry Pi the arm is plugged into (the robot computer) | Motors, camera, LeRobot's control loops, the Foxglove server |
-| `desk` | A laptop that only looks, trains and serves the policy | The Foxglove app, `train`, `serve-policy` |
+| `desk` | A laptop that only looks, trains and serves the policy | `foxglove` (starts the Foxglove desktop app, which pixi does not install), `train`, `serve-policy` |
 | `default` | One computer with the arm plugged in that does everything | Both of the above. linux-64 only: the Pi cannot use it, it uses `robot` |
 | `calibrate` | Only the calibrator | LeRobot 0.6.1 (the other three use 0.7.0) |
 
-On the robot computer (the `robot` and `calibrate` environments are the ones it needs; `pixi run -e robot update` installs both):
+On the robot computer, in the order you do it (the `robot` and `calibrate` environments are the ones it needs; `pixi run -e robot update` installs both later):
+
+1. The user must be in the `dialout` and `video` groups to open the arms and the camera. If it is not, an administrator runs `sudo usermod -aG dialout,video $USER`; log in again afterwards.
+2. Clone this repository to `~/Projects/elbo_lerobot` and install pixi so that it is at `~/.pixi/bin/pixi`. The service unit `deploy/elbo-ui.service` names exactly these two paths (`WorkingDirectory=%h/Projects/elbo_lerobot`, `ExecStart=%h/.pixi/bin/pixi run -e robot ui`).
+3. Install, and create `local.env` with the robot computer block filled in (`ELBO_SET` and `ELBO_CALIBRATION_REPO` included):
 
 ```bash
 pixi install -e robot
-pixi run -e robot test
 cp local.env.example local.env
+```
+
+4. Bring this set's calibration from the private calibration repository (it needs `ELBO_SET`, and a clone of that repository at `ELBO_CALIBRATION_REPO`; an existing `local.env` is kept):
+
+```bash
+pixi run -e robot restore-calibration
+```
+
+5. Check the install:
+
+```bash
+pixi run -e robot test
 ```
 
 On a laptop with no arm, see "Use the arm from a laptop" below. On one computer with the arm plugged in, `pixi install`, `pixi run test` and `pixi run <task>` use `default`. Sections 1 and 3 write their commands that way; on the robot computer add `-e robot` (`pixi run -e robot teleoperate`).
@@ -40,7 +55,7 @@ Set your devices in `local.env`. Git does not track this file. `local.env.exampl
 | `ELBO_SET` | Robot computer | Which set this is: the folder `sets/<ELBO_SET>` in the private calibration repository | |
 | `ELBO_CALIBRATION_REPO` | Robot computer | That repository's clone (default `~/Projects/elbo_calibration`) | |
 | `ELBO_UI_HOST` | Robot computer | The address the Foxglove server listens on: the computer's Tailscale address. Without it the server listens on this computer only. Never `0.0.0.0`: the server can move the arm | `tailscale ip -4` |
-| `HF_USER` | Both | The Hugging Face account that owns the datasets | Log in once with `hf auth login` |
+| `HF_USER` | Both | The Hugging Face account that owns the datasets | Log in once with `pixi run -e robot hf auth login` (laptop: `-e desk`) |
 | `ELBO_ROBOT` | Laptop | The robot computer's name on Tailscale (default: this computer) | `tailscale status` |
 | `ELBO_FOXGLOVE_LAYOUT` | Laptop | Id of the **Elbo twin** layout in your Foxglove account | Import `foxglove/elbo_twin.json` in Foxglove |
 
@@ -59,13 +74,15 @@ Set your devices in `local.env`. Git does not track this file. `local.env.exampl
 
 `lerobot == 0.7.0` and Python 3.12 are pinned. Four other pins in `pixi.toml` depend on the LeRobot version, so check each by hand when it changes:
 
-- `rustypot == 1.13.1`: the motor layer, the version the arm was tested with; it must be the same on linux-64 and on the Pi's linux-aarch64.
-- `huggingface-hub == 1.33.0` and `datasets == 5.1.0`: the versions the dataset upload and download were tested with; they must be the same on both platforms because the Pi records and uploads while a laptop downloads and trains.
-- The `calibrate` environment's `lerobot == 0.6.1`: the calibrator uses a motor call that 0.7.0 removed (`FeetechMotorsBus.broadcast_ping`), and it writes to the motors' memory, so it is not run on anything it was not tested on.
+- `rustypot == 1.13.1`: the motor layer, pinned to the version the arm ran on before; the same on linux-64 and on the Pi's linux-aarch64.
+- `huggingface-hub == 1.33.0` and `datasets == 5.1.0`: pinned so that the Pi and the laptop read and write the same dataset format: the Pi records and uploads while a laptop downloads and trains.
+- The `calibrate` environment's `lerobot == 0.6.1`: the calibrator uses a motor call that 0.7.0 removed (`FeetechMotorsBus.broadcast_ping`), and it writes to the motors' memory, so it is not run on any other version.
 
 ## Use the arm from a laptop
 
-The arm, its leader and its camera are plugged into the robot computer, which runs the Foxglove server. A laptop needs nothing of the arm: no calibration, no device port, no copied file. It only has to reach the robot computer over Tailscale. On the laptop:
+The arm, its leader and its camera are plugged into the robot computer, which runs the Foxglove server. A laptop needs nothing of the arm: no calibration, no device port, no copied file. It only has to reach the robot computer over Tailscale.
+
+Before you start, the laptop needs three things that pixi does not provide: pixi itself, the Foxglove desktop app installed and signed in to your account, and Tailscale logged in to the same network as the robot computer. Then, on the laptop:
 
 ```bash
 git clone https://github.com/AtharvaBhorpe/elbo_lerobot.git && cd elbo_lerobot
@@ -118,11 +135,11 @@ The second command opens the layout **Elbo twin** from your Foxglove account on 
 
 - **3D view:** the follower is drawn solid. The ghost on top is the leader, or in replay and rollout the command the follower gets.
 - **While no stage runs,** both arms are shown as you move them by hand, and nothing is written to a motor. This is the check after a calibration: the model must stand like the arm, and with both arms in the same pose the two models must overlap.
-- **Buttons** run the same tasks as sections 3 and 4: Teleoperate, and one tab each for Record, Replay, Train and Rollout. Edit the request beside a button first (dataset name, task text, episodes, policy). The server checks what you type: the dataset name takes letters, digits, `_`, `-` and `.`; the task text takes letters, digits, spaces and `. , - _` (up to 200 characters); numbers must be in a sensible range.
+- **Buttons** run the same tasks as sections 3 and 4: Teleoperate, and one tab each for Record, Replay, Train and Rollout. Edit the request beside a button first (dataset name, task text, episodes, policy). The server checks what you type: the dataset name takes letters, digits, `_`, `-` and `.`, and starts with a letter or digit; the task text takes letters, digits, spaces and `. , - _` (up to 200 characters); numbers must be in a sensible range.
 - **Train** only works on a computer that has the `train` task (the `default` environment). On the robot computer it is refused; train on the laptop from a terminal (section 4).
 - **Rollout** needs the laptop's policy server: run `serve-policy` there and paste the request it prints beside the button (section 4).
 - **Recalibrate follower / leader** need `RECALIBRATE` typed between the quotes of the request, because the old calibration stops fitting datasets and policies. The calibrator's questions appear in the log; type the answer beside the Answer button and press it. When it succeeds, the new calibration is backed up to the private calibration repository.
-- **One stage at a time.** Another start is refused with "Press Stop first", from any laptop, and any connected laptop may press Stop. Stop ends the stage; the follower's motors then switch off, so support it first. While recording, Stop finishes and saves the dataset (press it again to interrupt), and Next episode / Redo episode do what the arrow keys do in a terminal. A rollout is different, see section 4.
+- **One stage at a time.** Another start is refused with "Press Stop first", from any laptop, and any connected laptop may press Stop. Stop ends the stage; the follower's motors then switch off (after a rollout see the warning in section 4), so support it first. While recording, Stop finishes and saves the dataset (press it again to interrupt), and Next episode / Redo episode do what the arrow keys do in a terminal. A rollout is different, see section 4.
 - **Record continues** a dataset that already exists, here or on Hugging Face, unless it was recorded with another video codec.
 - **Replay** shows the live wrist camera, and in its tab the episode's recorded video playing in step, so you can compare the two. If the dataset is not on this computer it is downloaded first; the status shows that as a state.
 - The stage's output is in the Log panel, its state and your datasets in the status panel (episodes, and whether each is fully on Hugging Face), and the training loss in the Train tab.
@@ -176,10 +193,12 @@ pixi run -e desk train cube_to_bin act
 pixi run -e desk serve-policy cube_to_bin act
 ```
 
-- **Datasets:** `record` writes `datasets/<name>` on the robot computer and uploads it to `$HF_USER/<name>` (log in once with `hf auth login`; `HF_USER` is set in `local.env`). A dataset also carries a stamp of the calibration it was recorded with. If the upload fails, the recording stays and the status says it is not uploaded. `pixi run -e robot free-space <name>` deletes the local copy, and only if it is fully uploaded. `replay` and a continued `record` download the dataset again when it is not there. A dataset recorded with another video codec is not continued. `replay` and `rollout` warn when the calibration has changed since the dataset was recorded; they still start.
+- **Datasets:** `record` writes `datasets/<name>` on the robot computer and uploads it to `$HF_USER/<name>` (log in once with `pixi run -e robot hf auth login`; `HF_USER` is set in `local.env`). A dataset also carries a stamp of the calibration it was recorded with. If the upload fails, the recording stays and the status says it is not uploaded. `pixi run -e robot free-space <name>` deletes the local copy, and only if it is fully uploaded. `replay` and a continued `record` download the dataset again when it is not there. A dataset recorded with another video codec is not continued. `replay` and `rollout` warn when the calibration has changed since the dataset was recorded; they still start.
 - **Train** reads the dataset from Hugging Face; checkpoints go to `outputs/train/<policy>_<name>`. It also takes `diffusion` and `smolvla`. `pixi run -e desk train-dashboard` shows the training curves.
 - **Roll out through the policy server.** `serve-policy <name> [policy] [checkpoint]` (policy `act` or `smolvla`, checkpoint `last` by default) listens on the laptop's Tailscale address and prints a request. Paste it beside the Rollout button in Foxglove. The robot computer runs the control loop and asks the laptop for actions. SmolVLA needs the task text: the instruction the dataset was recorded with. Diffusion cannot be rolled out through the policy server. A policy can move a joint at most 5 degrees per step, whatever it asks for.
-- **After a rollout the follower holds.** However a rollout ends (it finished, someone pressed Stop, the laptop or the network was lost), the follower keeps its motors on and holds its position, and the status shows `holding`. Nothing else starts until a person supports the arm and presses Stop; that is the only thing that makes the follower slack. If the server starts and finds the follower powered, it starts in `holding`. A rollout that never switched the follower on (no policy server answered) leaves it as it was. Support the arm before pressing Stop.
+> [!WARNING]
+> After a rollout the follower holds. However a rollout ends (it finished, someone pressed Stop, the laptop or the network was lost), the follower keeps its motors on and holds its position, and the status shows `holding`. Nothing else starts until a person supports the arm and presses Stop; that is the only thing that makes the follower slack. If the server starts and finds the follower powered, it starts in `holding`. A rollout that never switched the follower on (no policy server answered) leaves it as it was. Support the arm before pressing Stop.
+
 - `pixi run -e robot replay cube_to_bin 0` replays one recorded episode on the follower.
 
 On one computer with the arm plugged in (`default`), the same tasks run without `-e`, and `pixi run rollout <name> <server> [policy] [task] [duration]` is what the Rollout button runs; `server` is the laptop that runs `serve-policy`.

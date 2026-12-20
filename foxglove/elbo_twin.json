@@ -245,7 +245,7 @@
       "layout": "vertical",
       "timeoutSeconds": 10,
       "buttonText": "Stop",
-      "buttonTooltip": "Stop the running stage. Support the follower first: its motors switch off. After a rollout the follower is holding; Stop lets it go slack",
+      "buttonTooltip": "Stop ends the running stage. During or after a rollout the follower keeps holding its position; a Stop while the status is holding lets it go slack, so support the arm first",
       "buttonColor": "#c62828"
     },
     "CallService!record": {

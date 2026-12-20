@@ -906,3 +906,14 @@ def test_update_fails_when_the_final_start_fails(tmp_path):
 def test_update_succeeds_when_everything_works(tmp_path):
     status, calls = _update_run(tmp_path, start_status=0)
     assert status == 0 and "pixi install -e calibrate" in calls
+
+
+def test_private_is_passed_on_as_true_or_false(ui):
+    assert ui.arguments("record", {"name": "cube", "private": "TRUE"})["private"] == "true"
+    assert ui.arguments("record", {"name": "cube", "private": True})["private"] == "true"
+
+
+def test_the_stop_button_says_what_stop_does_now():
+    panels = json.loads((ROOT / "foxglove/elbo_twin.json").read_text())["configById"]
+    tip = panels["CallService!stop"]["buttonTooltip"]
+    assert "holding" in tip and "support" in tip and "switch off" not in tip

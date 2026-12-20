@@ -133,6 +133,8 @@ def arguments(stage: str, request: dict) -> dict:
         raise ValueError(f"Invalid policy {values['policy']!r}: use act, diffusion or smolvla.")
     if "private" in values and str(values["private"]).lower() not in ("true", "false"):
         raise ValueError(f"Invalid private {values['private']!r}: use true or false.")
+    if "private" in values:
+        values["private"] = str(values["private"]).lower()  # what the shell command gets is exactly true or false
     if "task" in values and not TASK_TEXT.fullmatch(str(values["task"])):
         raise ValueError(f"Invalid task {values['task']!r}: use letters, digits, spaces and . , - _ only, at most 200 characters.")
     for field in NUMBERS.keys() & values.keys():
