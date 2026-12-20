@@ -288,6 +288,46 @@
       "buttonTooltip": "Run the trained policy on the follower for <duration> seconds",
       "buttonColor": "#2e7d32"
     },
+    "CallService!calibrate-follower": {
+      "serviceName": "/pipeline/calibrate-follower",
+      "requestPayload": "{\n  \"confirm\": \"RECALIBRATE\"\n}",
+      "editingMode": true,
+      "layout": "horizontal",
+      "timeoutSeconds": 10,
+      "buttonText": "Recalibrate follower",
+      "buttonTooltip": "Makes datasets and policies recorded with the current calibration unusable. Keep the request as it is to confirm. The questions appear in the log; answer them below",
+      "buttonColor": "#c62828"
+    },
+    "CallService!calibrate-leader": {
+      "serviceName": "/pipeline/calibrate-leader",
+      "requestPayload": "{\n  \"confirm\": \"RECALIBRATE\"\n}",
+      "editingMode": true,
+      "layout": "horizontal",
+      "timeoutSeconds": 10,
+      "buttonText": "Recalibrate leader",
+      "buttonTooltip": "Calibrates the leader, then aligns it to the follower. Keep the request as it is to confirm. The questions appear in the log; answer them below",
+      "buttonColor": "#c62828"
+    },
+    "CallService!align-leader": {
+      "serviceName": "/pipeline/align-leader",
+      "requestPayload": "{}",
+      "editingMode": false,
+      "layout": "horizontal",
+      "timeoutSeconds": 10,
+      "buttonText": "Align leader",
+      "buttonTooltip": "Re-align the leader to the follower after the follower was calibrated again",
+      "buttonColor": "#1565c0"
+    },
+    "CallService!answer": {
+      "serviceName": "/pipeline/answer",
+      "requestPayload": "{\n  \"text\": \"\"\n}",
+      "editingMode": true,
+      "layout": "horizontal",
+      "timeoutSeconds": 10,
+      "buttonText": "Answer",
+      "buttonTooltip": "Type the answer to the question in the log between the quotes, then press this button",
+      "buttonColor": "#1565c0"
+    },
     "Plot!loss": {
       "paths": [
         {
@@ -342,6 +382,24 @@
         {
           "title": "Rollout",
           "layout": "CallService!rollout"
+        },
+        {
+          "title": "Recalibrate",
+          "layout": {
+            "first": "CallService!calibrate-follower",
+            "second": {
+              "first": "CallService!calibrate-leader",
+              "second": {
+                "first": "CallService!align-leader",
+                "second": "CallService!answer",
+                "direction": "column"
+              },
+              "direction": "column",
+              "splitPercentage": 34
+            },
+            "direction": "column",
+            "splitPercentage": 28
+          }
         },
         {
           "title": "Joints",

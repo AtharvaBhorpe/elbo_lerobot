@@ -69,6 +69,9 @@ class PipelineHandle:
 
     def __init__(self, ui, pipeline, monkeypatch):
         self.ui, self.pipeline, self.monkeypatch = ui, pipeline, monkeypatch
+        self.lines: list[str] = []  # every line the stage logged, so a test is not racing the lines that follow the one it waits for
+        say = pipeline.say
+        pipeline.say = lambda text, *args, **kwargs: (self.lines.append(text), say(text, *args, **kwargs))[1]
 
     def __getattr__(self, name):
         return getattr(self.pipeline, name)
@@ -91,7 +94,7 @@ class PipelineHandle:
         assert wait_until(lambda: not self.pipeline.stage, timeout), f"{self.pipeline.stage} did not end in {timeout} s"
 
     def wait_for_log(self, text: str, timeout: float = 5) -> bool:
-        return wait_until(lambda: text in self.pipeline.last_line, timeout)
+        return wait_until(lambda: any(text in line for line in list(self.lines)), timeout)
 
 
 def wait_until(condition, timeout: float) -> bool:
@@ -113,10 +116,15 @@ def pipeline(ui, fake_bus, monkeypatch, tmp_path):
         records[arm] = ("/dev/null", path)
     monkeypatch.setattr(ui, "ARMS", records)
     monkeypatch.setattr(ui, "RELAY_SOCKET", str(tmp_path / "relay.sock"))
-    monkeypatch.setattr(ui.foxglove, "start_server", lambda **options: SimpleNamespace(stop=lambda: None))
+    server_options = {}
+    monkeypatch.setattr(ui.foxglove, "start_server", lambda **options: server_options.update(options) or SimpleNamespace(stop=lambda: None))
     monkeypatch.setattr(ui.cv2, "VideoCapture", FakeCamera)
     monkeypatch.setenv("ELBO_WRIST_CAM", "/dev/null")
+    monkeypatch.delenv("ELBO_SET", raising=False)  # a calibrate stage in a test must not back up into the developer's repository
     handle = PipelineHandle(ui, ui.Pipeline(), monkeypatch)
+    handle.server_options = server_options
+    # the relay thread reads ui.RELAY_SOCKET when it first runs: wait for it, or it may bind the real socket after this test ends
+    assert wait_until(lambda: (tmp_path / "relay.sock").exists(), 5), "the relay did not start"
     yield handle
     if handle.stage:  # a test that left a stage running
         os.killpg(handle.pid, signal.SIGKILL)

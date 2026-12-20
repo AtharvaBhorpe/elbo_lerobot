@@ -4,6 +4,7 @@ While no stage runs, both arms are shown as you move them by hand and nothing is
 A button in the Foxglove layout calls a service here, which runs the same pixi task you would type:
 
   /pipeline/teleoperate  /pipeline/record  /pipeline/replay  /pipeline/train  /pipeline/rollout
+  /pipeline/calibrate-follower  /pipeline/calibrate-leader  /pipeline/align-leader  /pipeline/answer
   /pipeline/next_episode  /pipeline/redo_episode  /pipeline/stop
 
 The stage's output goes to /pipeline/log, its state to /pipeline/status, training numbers to /train/metrics.
@@ -16,6 +17,7 @@ import os
 import pty
 import queue
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -35,10 +37,14 @@ from foxglove.websocket import Capability, Service
 
 from lerobot_robot_elbo import elbo_bus
 from lerobot_robot_elbo.twin import RELAY_SOCKET, Twin, follower_record_path, load_record, ticks_to_radians
+from backup_calibration import backup
 from robot_state import calibration_identity, versions
 
 # stage: does it use the arms. A stage's request fields and their defaults are its pixi task's arguments.
-STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "rollout": True}
+STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "rollout": True,
+          "calibrate-follower": True, "calibrate-leader": True, "align-leader": True}
+CALIBRATES = {"calibrate-follower": "follower", "calibrate-leader": "leader"}  # stage: the arm whose new calibration is backed up
+PROMPT_WAIT = 0.3  # seconds of silence after which an unfinished line (a question from `input()`) is shown
 
 
 def task_table() -> dict:
@@ -108,7 +114,8 @@ class Pipeline:
     def __init__(self):
         services = [Service(f"/pipeline/{name}", schema=foxglove.ServiceSchema(f"/pipeline/{name}"), handler=handler)
                     for name, handler in self.handlers().items()]
-        self.twin = Twin(host=os.environ.get("ELBO_UI_HOST") or "127.0.0.1", capabilities=[Capability.Services], supported_encodings=["json"], services=services)
+        self.host = os.environ.get("ELBO_UI_HOST") or "127.0.0.1"
+        self.twin = Twin(host=self.host, capabilities=[Capability.Services], supported_encodings=["json"], services=services)
         self.log = LogChannel("/pipeline/log")
         self.twin.image("wrist_recorded", np.zeros((1, 1, 3), np.uint8))  # the topic exists before the first replay
         self.status = foxglove.Channel("/pipeline/status")
@@ -132,7 +139,11 @@ class Pipeline:
             def handler(request) -> bytes:
                 if stage not in environment_tasks(os.environ.get("PIXI_ENVIRONMENT_NAME", "default")):
                     raise RuntimeError(f"{stage} is not available on this computer.")
-                values = arguments(stage, json.loads(request.payload or b"{}"))
+                fields = json.loads(request.payload or b"{}")
+                if stage in CALIBRATES and fields.pop("confirm", None) != "RECALIBRATE":
+                    raise RuntimeError(f"Recalibrating the {CALIBRATES[stage]} makes datasets and policies recorded with the current calibration "
+                                       f"unusable on it. Send {{\"confirm\": \"RECALIBRATE\"}} to continue.")
+                values = arguments(stage, fields)
                 with self.start_lock:  # two laptops pressing at once: one gets in, the other is refused
                     if self.stage:
                         raise RuntimeError(f"{self.stage} is running. Press Stop first.")
@@ -151,6 +162,12 @@ class Pipeline:
                 return reply(name)
             return handler
 
+        def answer(request) -> bytes:
+            if not self.stage:
+                raise RuntimeError("Nothing is running.")
+            os.write(self.terminal, json.loads(request.payload or b"{}")["text"].encode() + b"\n")
+            return reply("Sent")
+
         def stop(request) -> bytes:
             if not self.stage:
                 raise RuntimeError("Nothing is running.")
@@ -161,7 +178,7 @@ class Pipeline:
             os.killpg(self.pid, signal.SIGINT)  # the same as Ctrl-C in a terminal
             return reply(f"Interrupted {self.stage}")
 
-        return {**{stage: start(stage) for stage in STAGES}, **{name: key(name) for name in RECORD_KEYS}, "stop": stop}
+        return {**{stage: start(stage) for stage in STAGES}, **{name: key(name) for name in RECORD_KEYS}, "answer": answer, "stop": stop}
 
     # --- a stage: one pixi task in its own terminal ---
 
@@ -181,12 +198,18 @@ class Pipeline:
     def read_output(self, stage: str) -> None:
         pending = b""
         while True:
-            try:
-                data = os.read(self.terminal, 65536)
-            except OSError:  # the stage closed its terminal
-                data = b""
-            *lines, pending = (pending + data).replace(b"\r", b"\n").split(b"\n")
-            for line in lines if data else [pending]:
+            if pending and not select.select([self.terminal], [], [], PROMPT_WAIT)[0]:
+                lines, data = [pending], b"-"  # a question waits for its answer: show it now
+                pending = b""
+            else:
+                try:
+                    data = os.read(self.terminal, 65536)
+                except OSError:  # the stage closed its terminal
+                    data = b""
+                *lines, pending = (pending + data).replace(b"\r", b"\n").split(b"\n")
+                if not data:
+                    lines = [pending]
+            for line in lines:
                 if text := ANSI.sub("", line.decode(errors="replace")).strip():
                     self.say(text)
                     if stage == "train" and (numbers := metrics(text)):
@@ -197,7 +220,24 @@ class Pipeline:
         os.close(self.terminal)
         self.say(f"{stage} ended" + (f" with exit code {os.waitstatus_to_exitcode(code)}" if code else ""),
                  LogLevel.Error if code else LogLevel.Info)
-        self.stage = None  # the main loop takes the arms back
+        try:
+            if stage in CALIBRATES and not code:
+                self.back_up(CALIBRATES[stage])
+        finally:
+            self.stage = None  # the main loop takes the arms back
+
+    def back_up(self, arm: str) -> None:
+        """Copy the new calibration to the private repository; a failure is logged and leaves it saved on this computer only."""
+        try:
+            if not (set_name := os.environ.get("ELBO_SET")):
+                raise RuntimeError("ELBO_SET is not set")
+            identity = calibration_identity(ARMS[arm][1])["id"]
+            repo = Path(os.environ.get("ELBO_CALIBRATION_REPO") or Path.home() / "Projects" / "elbo_calibration")
+            backup(repo, set_name, Path(__file__).parents[1])
+        except (Exception, SystemExit) as error:  # backup() exits for a bad set name or a missing repository
+            self.say(f"The new {arm} calibration is saved on this computer but NOT backed up: {error}", LogLevel.Error)
+        else:
+            self.say(f"The new {arm} calibration {identity} is backed up.")
 
     def say(self, text: str, level=LogLevel.Info) -> None:
         self.last_line = text
@@ -280,6 +320,10 @@ class Pipeline:
         for info in Path("datasets").glob("*/meta/info.json"):
             datasets[info.parts[1]] = json.loads(info.read_text()).get("total_episodes")
         record = ARMS["follower"][1]
+        try:
+            identity = calibration_identity(record)
+        except (OSError, ValueError, KeyError):  # no record, or one that is damaged: the status still goes out
+            identity = {"id": "", "date": None}
         return {
             "stage": self.stage or "idle",
             "seconds": round(time.time() - self.started) if self.stage else 0,
@@ -287,14 +331,14 @@ class Pipeline:
             "datasets": datasets,  # name: episodes
             "trained": sorted(path.parts[2] for path in Path("outputs/train").glob("*/checkpoints/last")),
             "version": self.version,
-            "calibration": calibration_identity(record) if record.is_file() else {"id": "", "date": None},
+            "calibration": identity,
         }
 
     def publish_status(self) -> None:
         self.status.log(self.status_message())
 
     def loop(self) -> None:
-        print(f"Open Foxglove with `pixi run foxglove` (ws://{os.environ.get('ELBO_UI_HOST') or '127.0.0.1'}:8765). Ctrl-C to stop.")
+        print(f"Open Foxglove with `pixi run foxglove` (ws://{self.host}:8765). Ctrl-C to stop.")
         published = 0.0
         try:
             while True:

@@ -1,5 +1,6 @@
 """The Foxglove server as the Pi runs it: bound to a chosen address, one stage at a time, no motor written while idle."""
 
+import json
 import tomllib
 from pathlib import Path
 
@@ -117,3 +118,145 @@ def test_a_failed_update_starts_the_server_again_and_still_fails():
 def test_installing_the_service_twice_is_safe():
     cmd = _task("install-service")
     assert "mkdir -p" in cmd and "daemon-reload" in cmd and "enable --now elbo-ui" in cmd
+
+
+# --- the host the server binds to ---
+
+
+@pytest.fixture
+def no_host(monkeypatch):
+    monkeypatch.delenv("ELBO_UI_HOST", raising=False)
+
+
+@pytest.fixture
+def tailscale_host(monkeypatch):
+    monkeypatch.setenv("ELBO_UI_HOST", "100.64.0.7")
+
+
+def test_ui_binds_to_this_computer_when_no_host_is_set(no_host, pipeline):
+    assert pipeline.server_options["host"] == "127.0.0.1"
+
+
+def test_ui_passes_the_configured_host_to_the_server(tailscale_host, pipeline):
+    assert pipeline.server_options["host"] == "100.64.0.7"
+
+
+def test_a_malformed_follower_record_does_not_end_the_status(pipeline, tmp_path):
+    (tmp_path / "elbo_tool/elbo.json").write_text('{"motors": ')
+    assert pipeline.status_message()["calibration"] == {"id": "", "date": None}
+    (tmp_path / "elbo_tool/elbo.json").write_text("{}")  # no motors
+    assert pipeline.status_message()["calibration"] == {"id": "", "date": None}
+
+
+# --- recalibrating from the laptop ---
+
+
+def test_recalibrate_needs_the_confirmation_and_names_the_consequence(pipeline):
+    with pytest.raises(RuntimeError, match="datasets and policies"):
+        pipeline.call("calibrate-follower", {})
+    with pytest.raises(RuntimeError, match="datasets and policies"):
+        pipeline.call("calibrate-follower", {"confirm": "yes"})
+    assert pipeline.requests.qsize() == 0 and not pipeline.pending
+    pipeline.call("calibrate-follower", {"confirm": "RECALIBRATE"})
+    assert pipeline.requests.qsize() == 1
+
+
+def test_recalibrating_the_leader_needs_the_confirmation_too(pipeline):
+    with pytest.raises(RuntimeError, match="Recalibrating the leader"):
+        pipeline.call("calibrate-leader", {})
+    assert pipeline.requests.qsize() == 0 and not pipeline.pending
+    pipeline.call("calibrate-leader", {"confirm": "RECALIBRATE"})
+    assert pipeline.requests.qsize() == 1
+
+
+def test_aligning_the_leader_needs_no_confirmation(pipeline):
+    pipeline.call("align-leader", {})
+    assert pipeline.requests.qsize() == 1
+
+
+def test_answer_reaches_the_running_stage(pipeline):
+    pipeline.run_fake("calibrate-follower", child=["sh", "-c", "read line; echo got:$line"])
+    pipeline.call("answer", {"text": "WRITE_EEPROM"})
+    assert pipeline.wait_for_log("got:WRITE_EEPROM")
+
+
+def test_a_prompt_without_a_newline_reaches_the_log_before_it_is_answered(pipeline):
+    pipeline.run_fake("calibrate-follower", child=["sh", "-c", "printf 'Type X to continue: '; read line; echo got:$line"])
+    assert pipeline.wait_for_log("Type X to continue:", timeout=1)
+    pipeline.call("answer", {"text": "X"})
+    assert pipeline.wait_for_log("got:X")
+
+
+def test_answer_is_refused_when_idle(pipeline):
+    with pytest.raises(RuntimeError, match="Nothing is running"):
+        pipeline.call("answer", {"text": "y"})
+
+
+def test_answer_is_refused_while_a_start_is_pending(pipeline):
+    pipeline.call("calibrate-follower", {"confirm": "RECALIBRATE"})
+    with pytest.raises(RuntimeError, match="Nothing is running"):
+        pipeline.call("answer", {"text": "y"})
+
+
+@pytest.fixture
+def backups(ui, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ui, "backup", lambda *args: calls.append(args))
+    monkeypatch.setenv("ELBO_SET", "set1")
+    monkeypatch.setenv("ELBO_CALIBRATION_REPO", str(tmp_path / "calibration_repo"))
+    return calls
+
+
+@pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
+def test_successful_calibration_is_backed_up(pipeline, backups, stage, tmp_path):
+    pipeline.run_fake(stage, child=["true"])
+    pipeline.wait_idle()
+    assert backups == [(tmp_path / "calibration_repo", "set1", ROOT)]
+    assert "backed up" in pipeline.last_line and "NOT" not in pipeline.last_line
+
+
+def test_a_failed_backup_is_logged_and_the_server_goes_on(pipeline, ui, monkeypatch, backups):
+    def broken(*args):
+        raise RuntimeError("The backup is committed locally but not pushed to /x: no network")
+
+    monkeypatch.setattr(ui, "backup", broken)
+    pipeline.run_fake("calibrate-follower", child=["true"])
+    pipeline.wait_idle()
+    assert "NOT backed up" in pipeline.last_line and "no network" in pipeline.last_line
+    pipeline.call("teleoperate", {})  # the server takes the next start
+
+
+def test_a_backup_that_exits_is_logged_and_the_server_goes_on(pipeline, ui, monkeypatch, backups):
+    monkeypatch.setattr(ui, "backup", lambda *args: exit("Invalid set name 'a/b'"))
+    pipeline.run_fake("calibrate-leader", child=["true"])
+    pipeline.wait_idle()
+    assert "NOT backed up" in pipeline.last_line and "Invalid set name" in pipeline.last_line
+
+
+def test_without_a_set_name_the_calibration_is_saved_but_not_backed_up(pipeline, backups, monkeypatch):
+    monkeypatch.delenv("ELBO_SET")
+    pipeline.run_fake("calibrate-follower", child=["true"])
+    pipeline.wait_idle()
+    assert backups == [] and "NOT backed up" in pipeline.last_line and "ELBO_SET" in pipeline.last_line
+
+
+def test_a_calibration_that_fails_is_not_backed_up(pipeline, backups):
+    pipeline.run_fake("calibrate-follower", child=["false"])
+    pipeline.wait_idle()
+    assert backups == [] and "exit code 1" in pipeline.last_line
+
+
+def test_aligning_the_leader_is_not_backed_up(pipeline, backups):
+    pipeline.run_fake("align-leader", child=["true"])
+    pipeline.wait_idle()
+    assert backups == []
+
+
+def test_the_layout_has_a_button_for_each_recalibrate_service():
+    panels = json.loads((ROOT / "foxglove/elbo_twin.json").read_text())["configById"]
+    services = {panel["serviceName"]: panel for name, panel in panels.items() if name.startswith("CallService!")}
+    for name in ("calibrate-follower", "calibrate-leader", "align-leader", "answer"):
+        assert f"/pipeline/{name}" in services
+    for name in ("calibrate-follower", "calibrate-leader"):
+        assert json.loads(services[f"/pipeline/{name}"]["requestPayload"]) == {"confirm": "RECALIBRATE"}
+    assert json.loads(services["/pipeline/answer"]["requestPayload"]) == {"text": ""}
