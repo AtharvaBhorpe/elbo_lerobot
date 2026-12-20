@@ -37,7 +37,7 @@ from foxglove.websocket import Capability, Service
 
 from lerobot_robot_elbo import elbo_bus
 from lerobot_robot_elbo.twin import RELAY_SOCKET, Twin, follower_record_path, load_record, ticks_to_radians
-from backup_calibration import backup
+from backup_calibration import backup, calibration_repo, calibration_set
 from datasets_hub import DATASETS, ensure_local, is_pushed, require_account, upload_stamp
 from robot_state import STAMP, calibration_identity, dataset_calibration, stamp_dataset, versions
 
@@ -129,6 +129,8 @@ class Pipeline:
         self.buses, self.camera = {}, None
         self.pending, self.requested = False, ""  # a start was accepted and its stage is not running yet
         self.start_lock = threading.Lock()
+        self.terminal_lock = threading.Lock()  # a write or a signal to the stage, against the stage's terminal closing
+        self.backing_up = False  # the calibration stage has ended; its backup is running
         self.version = versions(Path(__file__).parents[1])
         self.pushed: dict[str, bool] = {}  # dataset name: is it fully on Hugging Face; the status reads this, it never asks the network
         self.refresh_pushed()
@@ -152,6 +154,7 @@ class Pipeline:
                                        f"unusable on it. Send {{\"confirm\": \"RECALIBRATE\"}} to continue.")
                 values = arguments(stage, fields)
                 with self.start_lock:  # two laptops pressing at once: one gets in, the other is refused
+                    self.check_not_backing_up()
                     if self.stage:
                         raise RuntimeError(f"{self.stage} is running. Press Stop first.")
                     if self.pending:
@@ -166,29 +169,50 @@ class Pipeline:
 
         def key(name):
             def handler(request) -> bytes:
+                self.check_not_backing_up()
                 if self.stage != "record":
                     raise RuntimeError("Only while recording.")
-                os.write(self.terminal, RECORD_KEYS[name])
+                self.to_stage(RECORD_KEYS[name])
                 return reply(name)
             return handler
 
         def answer(request) -> bytes:
+            self.check_not_backing_up()
             if not self.stage:
                 raise RuntimeError("Nothing is running.")
-            os.write(self.terminal, json.loads(request.payload or b"{}")["text"].encode() + b"\n")
+            self.to_stage(json.loads(request.payload or b"{}")["text"].encode() + b"\n")
             return reply("Sent")
 
         def stop(request) -> bytes:
+            self.check_not_backing_up()
             if not self.stage:
                 raise RuntimeError("Nothing is running.")
             if self.stage == "record" and not self.stopping:  # "q" lets LeRobot save the episode and finish the dataset
                 self.stopping = True
-                os.write(self.terminal, b"q")
+                self.to_stage(b"q")
                 return reply("Finishing the recording. Press Stop again to interrupt it.")
-            os.killpg(self.pid, signal.SIGINT)  # the same as Ctrl-C in a terminal
+            self.interrupt()
             return reply(f"Interrupted {self.stage}")
 
         return {**{stage: start(stage) for stage in STAGES}, **{name: key(name) for name in RECORD_KEYS}, "answer": answer, "stop": stop}
+
+    def check_not_backing_up(self) -> None:
+        if self.backing_up:
+            raise RuntimeError("Backing up the new calibration. Wait until it is done.")
+
+    def to_stage(self, data: bytes) -> None:
+        """Write to the running stage's terminal; refused once the stage has ended (its terminal is closed and its number may be reused)."""
+        with self.terminal_lock:
+            if self.terminal is None:
+                raise RuntimeError("Nothing is running.")
+            os.write(self.terminal, data)
+
+    def interrupt(self) -> None:
+        """Ctrl-C to the running stage; refused once the stage has ended (its process is reaped)."""
+        with self.terminal_lock:
+            if self.pid is None:
+                raise RuntimeError("Nothing is running.")
+            os.killpg(self.pid, signal.SIGINT)
 
     # --- a stage: one pixi task in its own terminal ---
 
@@ -279,7 +303,10 @@ class Pipeline:
             if not data:
                 break
         _, code = os.waitpid(self.pid, 0)
-        os.close(self.terminal)
+        with self.terminal_lock:  # from here no write or signal can reach the dead stage
+            os.close(self.terminal)
+            self.terminal = self.pid = None
+            self.backing_up = stage in CALIBRATES and not code
         self.say(f"{stage} ended" + (f" with exit code {os.waitstatus_to_exitcode(code)}" if code else ""),
                  LogLevel.Error if code else LogLevel.Info)
         try:
@@ -288,18 +315,17 @@ class Pipeline:
             if stage == "record" and not code:
                 self.stamp(self.replaying[0])
         finally:
+            self.backing_up = False
             self.stage = None  # the main loop takes the arms back
             self.refresh_pushed()
 
     def back_up(self, arm: str) -> None:
         """Copy the new calibration to the private repository; a failure is logged and leaves it saved on this computer only."""
         try:
-            if not (set_name := os.environ.get("ELBO_SET")):
-                raise RuntimeError("ELBO_SET is not set")
+            set_name, repo = calibration_set(), calibration_repo()
             identity = calibration_identity(ARMS[arm][1])["id"]
-            repo = Path(os.environ.get("ELBO_CALIBRATION_REPO") or Path.home() / "Projects" / "elbo_calibration")
             backup(repo, set_name, Path(__file__).parents[1])
-        except (Exception, SystemExit) as error:  # backup() exits for a bad set name or a missing repository
+        except (Exception, SystemExit) as error:  # the backup module exits for an unset ELBO_SET, a bad set name or a missing repository
             self.say(f"The new {arm} calibration is saved on this computer but NOT backed up: {error}", LogLevel.Error)
         else:
             self.say(f"The new {arm} calibration {identity} is backed up.")
@@ -390,7 +416,7 @@ class Pipeline:
         except (OSError, ValueError, KeyError):  # no record, or one that is damaged: the status still goes out
             identity = {"id": "", "date": None}
         return {
-            "stage": self.stage or "idle",
+            "stage": "backing up the new calibration" if self.backing_up else self.stage or "idle",
             "seconds": round(time.time() - self.started) if self.stage else 0,
             "last_line": self.last_line,
             "datasets": datasets,  # name: {episodes, pushed}
@@ -424,9 +450,11 @@ class Pipeline:
         except KeyboardInterrupt:
             pass
         finally:
-            if self.stage:
-                os.killpg(self.pid, signal.SIGINT)
+            try:
+                self.interrupt()
                 time.sleep(2)  # let the stage switch the follower's torque off
+            except (RuntimeError, ProcessLookupError):  # no stage, or one that has just ended
+                pass
             self.close_arms()
             self.twin.stop()
 

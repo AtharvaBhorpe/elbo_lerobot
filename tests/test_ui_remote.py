@@ -205,6 +205,7 @@ def test_answer_is_refused_while_a_start_is_pending(pipeline):
 def backups(ui, monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(ui, "backup", lambda *args: calls.append(args))
+    (tmp_path / "calibration_repo/.git").mkdir(parents=True)
     monkeypatch.setenv("ELBO_SET", "set1")
     monkeypatch.setenv("ELBO_CALIBRATION_REPO", str(tmp_path / "calibration_repo"))
     return calls
@@ -260,8 +261,8 @@ def test_the_layout_has_a_button_for_each_recalibrate_service():
     services = {panel["serviceName"]: panel for name, panel in panels.items() if name.startswith("CallService!")}
     for name in ("calibrate-follower", "calibrate-leader", "align-leader", "answer"):
         assert f"/pipeline/{name}" in services
-    for name in ("calibrate-follower", "calibrate-leader"):
-        assert json.loads(services[f"/pipeline/{name}"]["requestPayload"]) == {"confirm": "RECALIBRATE"}
+    for name in ("calibrate-follower", "calibrate-leader"):  # the person types the confirmation, so the consequence is read first
+        assert json.loads(services[f"/pipeline/{name}"]["requestPayload"]) == {"confirm": ""}
     assert json.loads(services["/pipeline/answer"]["requestPayload"]) == {"text": ""}
 
 
@@ -418,3 +419,44 @@ def test_the_push_state_is_refreshed_when_a_stage_ends(pipeline, ui, monkeypatch
     pipeline.run_fake("teleoperate", child=["true"])
     pipeline.wait_idle()
     assert wait_until(lambda: pipeline.pushed == {"cube": True}, 5)
+
+
+def test_without_a_calibration_repository_nothing_is_created_and_it_is_logged(pipeline, ui, monkeypatch, tmp_path):
+    monkeypatch.setenv("ELBO_SET", "set1")
+    monkeypatch.setenv("ELBO_CALIBRATION_REPO", str(tmp_path / "not_cloned"))
+    pipeline.run_fake("calibrate-follower", child=["true"])
+    pipeline.wait_idle()
+    assert "NOT backed up" in pipeline.last_line and "No calibration repository" in pipeline.last_line
+    assert not (tmp_path / "not_cloned").exists()
+
+
+def test_nothing_reaches_a_stage_during_its_backup(pipeline, ui, monkeypatch, backups):
+    import threading
+
+    inside, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(ui, "backup", lambda *args: (inside.set(), release.wait(10)))
+    pipeline.run_fake("calibrate-follower", child=["true"])
+    try:
+        assert inside.wait(5)
+        for name, request in (("answer", {"text": "y"}), ("stop", {}), ("next_episode", {}), ("teleoperate", {})):
+            with pytest.raises(RuntimeError, match="Backing up the new calibration"):
+                pipeline.call(name, request)
+        assert pipeline.status_message()["stage"] == "backing up the new calibration"
+        assert pipeline.terminal is None and pipeline.pid is None and pipeline.requests.qsize() == 0
+    finally:
+        release.set()
+    pipeline.wait_idle()
+    assert pipeline.status_message()["stage"] == "idle"
+
+
+def test_answer_and_stop_are_refused_once_a_stage_has_ended(pipeline):
+    pipeline.run_fake("train", child=["true"])
+    pipeline.wait_idle()
+    for name in ("answer", "stop"):
+        with pytest.raises(RuntimeError, match="Nothing is running"):
+            pipeline.call(name, {"text": "y"})
+    pipeline.pipeline.stage = "train"  # the window after the terminal closed and before the stage is cleared
+    for name in ("answer", "stop"):
+        with pytest.raises(RuntimeError, match="Nothing is running"):
+            pipeline.call(name, {"text": "y"})
+    pipeline.pipeline.stage = None

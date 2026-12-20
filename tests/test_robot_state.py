@@ -1,4 +1,6 @@
 import json
+import os
+import shutil
 from importlib import metadata
 import subprocess
 import sys
@@ -231,3 +233,28 @@ def test_a_rebase_that_cannot_complete_is_aborted_and_reported(tmp_path, remote)
     with pytest.raises(RuntimeError, match="committed locally but not pushed"):
         backup(repo_b, "set1", make_workspace(tmp_path / "b", '{"motors": {"x": 2}}'))  # the same set from two computers: conflict
     assert git("status", "--short", cwd=repo_b) == "" and not (repo_b / ".git/rebase-merge").exists()
+
+
+def test_backup_and_restore_refuse_a_directory_that_is_not_a_repository(tmp_path):
+    missing = tmp_path / "not_cloned"
+    for action in (backup, restore):
+        with pytest.raises(SystemExit, match="No calibration repository"):
+            action(missing, "set1", make_workspace(tmp_path / f"w_{action.__name__}", '{"motors": {}}'))
+    assert not missing.exists()
+
+
+def test_a_stalled_git_push_is_reported_as_not_pushed_and_never_asks_for_a_password(tmp_path, remote, monkeypatch):
+    import backup_calibration
+
+    bare, repo = remote
+    real_git = shutil.which("git")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "git").write_text(f'#!/bin/sh\ncase "$*" in *ls-remote*) echo "prompt=$GIT_TERMINAL_PROMPT" > {tmp_path}/seen; exec sleep 20;; esac\nexec {real_git} "$@"\n')
+    (fake / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    monkeypatch.setattr(backup_calibration, "GIT_TIMEOUT", 0.5)
+    with pytest.raises(RuntimeError, match="committed locally but not pushed.*did not finish"):
+        backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {}}'))
+    assert "set1" in git("log", "-1", "--format=%B", cwd=repo)
+    assert (tmp_path / "seen").read_text().strip() == "prompt=0"

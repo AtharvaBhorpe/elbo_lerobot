@@ -290,22 +290,22 @@
     },
     "CallService!calibrate-follower": {
       "serviceName": "/pipeline/calibrate-follower",
-      "requestPayload": "{\n  \"confirm\": \"RECALIBRATE\"\n}",
+      "requestPayload": "{\n  \"confirm\": \"\"\n}",
       "editingMode": true,
       "layout": "horizontal",
       "timeoutSeconds": 10,
       "buttonText": "Recalibrate follower",
-      "buttonTooltip": "Makes datasets and policies recorded with the current calibration unusable. Keep the request as it is to confirm. The questions appear in the log; answer them below",
+      "buttonTooltip": "Makes datasets and policies recorded with the current calibration unusable. Type RECALIBRATE between the quotes of the request to confirm. The questions appear in the log; answer them below",
       "buttonColor": "#c62828"
     },
     "CallService!calibrate-leader": {
       "serviceName": "/pipeline/calibrate-leader",
-      "requestPayload": "{\n  \"confirm\": \"RECALIBRATE\"\n}",
+      "requestPayload": "{\n  \"confirm\": \"\"\n}",
       "editingMode": true,
       "layout": "horizontal",
       "timeoutSeconds": 10,
       "buttonText": "Recalibrate leader",
-      "buttonTooltip": "Calibrates the leader, then aligns it to the follower. Keep the request as it is to confirm. The questions appear in the log; answer them below",
+      "buttonTooltip": "Calibrates the leader, then aligns it to the follower. Type RECALIBRATE between the quotes of the request to confirm. The questions appear in the log; answer them below",
       "buttonColor": "#c62828"
     },
     "CallService!align-leader": {

@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from robot_state import calibration_identity  # noqa: E402
 
 FOLLOWER_RECORD = Path("calibration/elbo_tool/elbo.json")
+GIT_TIMEOUT = 60  # seconds a git command may take: a stalled network must not hold the caller for ever
 
 
 SET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -29,9 +30,32 @@ def check_set_name(set_name: str) -> None:
         sys.exit(f"Invalid set name {set_name!r}: use letters, digits, '-' and '_' only, starting with a letter or digit.")
 
 
+def calibration_set() -> str:
+    """The set this computer belongs to (ELBO_SET)."""
+    if not (set_name := os.environ.get("ELBO_SET")):
+        sys.exit("ELBO_SET is not set. Put e.g. ELBO_SET=set1 in local.env, or set it for this command.")
+    return set_name
+
+
+def check_repo(repo: Path) -> None:
+    if not (repo / ".git").exists():
+        sys.exit(f"No calibration repository at {repo}. Clone it there, or set ELBO_CALIBRATION_REPO.")
+
+
+def calibration_repo() -> Path:
+    """The private calibration repository (ELBO_CALIBRATION_REPO, default ~/Projects/elbo_calibration); exits when it is not cloned."""
+    repo = Path(os.environ.get("ELBO_CALIBRATION_REPO") or Path.home() / "Projects" / "elbo_calibration")
+    check_repo(repo)
+    return repo
+
+
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    """Run git in the repository; a failure raises with git's own reason."""
-    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    """Run git in the repository, never asking for a password and never for longer than GIT_TIMEOUT; a failure raises with git's own reason."""
+    argv = ["git", "-C", str(repo), *args]
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=GIT_TIMEOUT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired:
+        done = subprocess.CompletedProcess(argv, 124, "", f"git did not finish within {GIT_TIMEOUT} s (is the network down?)")
     if check and done.returncode:
         raise RuntimeError(f"git {' '.join(args)} failed in {repo}: {done.stderr.strip()}")
     return done
@@ -50,6 +74,7 @@ def author_options(repo: Path, set_name: str) -> list[str]:
 
 def backup(repo: Path, set_name: str, workspace: Path) -> None:
     """Copy calibration/ and local.env into the repository, commit them with the follower's identity, and push."""
+    check_repo(repo)
     check_set_name(set_name)
     target = repo / "sets" / set_name / "elbo_lerobot"
     shutil.rmtree(target / "calibration", ignore_errors=True)  # a file removed here is removed in the backup too
@@ -87,6 +112,7 @@ def integrate_and_push(repo: Path, set_name: str) -> None:
 
 def restore(repo: Path, set_name: str, workspace: Path) -> None:
     """Copy a set's calibration into the workspace. An existing local.env is kept."""
+    check_repo(repo)
     check_set_name(set_name)
     if has_remote(repo):
         git(repo, "pull", "--ff-only")
@@ -102,10 +128,6 @@ def restore(repo: Path, set_name: str, workspace: Path) -> None:
 if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in ("backup", "restore"):
         sys.exit("Usage: python scripts/backup_calibration.py backup|restore")
-    if not (set_name := os.environ.get("ELBO_SET")):
-        sys.exit("ELBO_SET is not set. Put e.g. ELBO_SET=set1 in local.env, or set it for this command.")
-    repo = Path(os.environ.get("ELBO_CALIBRATION_REPO") or Path.home() / "Projects" / "elbo_calibration")
-    if not (repo / ".git").exists():
-        sys.exit(f"No calibration repository at {repo}. Clone it there, or set ELBO_CALIBRATION_REPO.")
+    set_name, repo = calibration_set(), calibration_repo()
     workspace = Path(os.environ["PIXI_PROJECT_ROOT"]) if "PIXI_PROJECT_ROOT" in os.environ else Path(__file__).parents[1]
     {"backup": backup, "restore": restore}[sys.argv[1]](repo, set_name, workspace)
