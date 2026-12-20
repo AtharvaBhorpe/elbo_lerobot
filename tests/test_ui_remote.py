@@ -490,10 +490,15 @@ def backups(ui, monkeypatch, tmp_path):
     return calls
 
 
+def recalibrates(ui, stage, code=0):
+    """A stage child that writes a new record for the arm the stage calibrates, then exits with `code`."""
+    return ["sh", "-c", f"""printf '{{"motors": {{}}}}' > '{ui.ARMS[ui.CALIBRATES[stage]][1]}'; exit {code}"""]
+
+
 @pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
-def test_successful_calibration_is_backed_up(pipeline, backups, stage, tmp_path, monkeypatch):
+def test_successful_calibration_is_backed_up(pipeline, ui, backups, stage, tmp_path, monkeypatch):
     monkeypatch.setenv("ELBO_CALIBRATION_DIR", str(tmp_path / "cal"))
-    pipeline.run_fake(stage, child=["true"])
+    pipeline.run_fake(stage, child=recalibrates(ui, stage))
     pipeline.wait_idle()
     assert backups == [(tmp_path / "calibration_repo", "set1", ROOT, tmp_path / "cal")]
     assert "backed up" in pipeline.last_line and "NOT" not in pipeline.last_line
@@ -504,7 +509,7 @@ def test_a_failed_backup_is_logged_and_the_server_goes_on(pipeline, ui, monkeypa
         raise RuntimeError("The backup is committed locally but not pushed to /x: no network")
 
     monkeypatch.setattr(ui, "backup", broken)
-    pipeline.run_fake("calibrate-follower", child=["true"])
+    pipeline.run_fake("calibrate-follower", child=recalibrates(ui, "calibrate-follower"))
     pipeline.wait_idle()
     assert "NOT backed up" in pipeline.last_line and "no network" in pipeline.last_line
     pipeline.call("teleoperate", {})  # the server takes the next start
@@ -512,22 +517,45 @@ def test_a_failed_backup_is_logged_and_the_server_goes_on(pipeline, ui, monkeypa
 
 def test_a_backup_that_exits_is_logged_and_the_server_goes_on(pipeline, ui, monkeypatch, backups):
     monkeypatch.setattr(ui, "backup", lambda *args: exit("Invalid set name 'a/b'"))
-    pipeline.run_fake("calibrate-leader", child=["true"])
+    pipeline.run_fake("calibrate-leader", child=recalibrates(ui, "calibrate-leader"))
     pipeline.wait_idle()
     assert "NOT backed up" in pipeline.last_line and "Invalid set name" in pipeline.last_line
 
 
-def test_without_a_set_name_the_calibration_is_saved_but_not_backed_up(pipeline, backups, monkeypatch):
+def test_without_a_set_name_the_calibration_is_saved_but_not_backed_up(pipeline, ui, backups, monkeypatch):
     monkeypatch.delenv("ELBO_SET")
-    pipeline.run_fake("calibrate-follower", child=["true"])
+    pipeline.run_fake("calibrate-follower", child=recalibrates(ui, "calibrate-follower"))
     pipeline.wait_idle()
     assert backups == [] and "NOT backed up" in pipeline.last_line and "ELBO_SET" in pipeline.last_line
 
 
-def test_a_calibration_that_fails_is_not_backed_up(pipeline, backups):
-    pipeline.run_fake("calibrate-follower", child=["false"])
+@pytest.mark.parametrize("code", [0, 1, 2, 130])
+def test_a_calibration_that_leaves_the_record_as_it_was_is_not_backed_up(pipeline, backups, code):
+    pipeline.run_fake("calibrate-follower", child=["sh", "-c", f"exit {code}"])
     pipeline.wait_idle()
-    assert backups == [] and "exit code 1" in pipeline.last_line
+    assert backups == [] and not pipeline.wait_for_log("press Align leader", timeout=0)
+
+
+def test_a_calibration_committed_whose_last_torque_off_failed_is_backed_up(pipeline, ui, backups):
+    pipeline.run_fake("calibrate-follower", child=recalibrates(ui, "calibrate-follower", code=1))
+    pipeline.wait_idle()
+    assert len(backups) == 1 and "backed up" in pipeline.last_line and "NOT" not in pipeline.last_line
+    assert pipeline.wait_for_log("ended with exit code 1", timeout=0) and pipeline.wait_for_log("press Align leader", timeout=0)
+
+
+@pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
+def test_a_restore_that_did_not_complete_is_named_in_the_log(pipeline, stage):
+    pipeline.run_fake(stage, child=["sh", "-c", "exit 4"])
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log(f"{stage} ended with exit code 4: the restore of the previous calibration did not complete; "
+                                 "the calibrator's lines above name the joints", timeout=0)
+
+
+def test_exit_code_4_of_another_stage_is_not_a_restore(pipeline):
+    pipeline.run_fake("align-leader", child=["sh", "-c", "exit 4"])
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log("align-leader ended with exit code 4", timeout=0)
+    assert not pipeline.wait_for_log("restore", timeout=0)
 
 
 def test_aligning_the_leader_is_not_backed_up(pipeline, backups):
@@ -729,7 +757,7 @@ def test_the_push_state_is_refreshed_when_a_stage_ends(pipeline, ui, monkeypatch
 def test_without_a_calibration_repository_nothing_is_created_and_it_is_logged(pipeline, ui, monkeypatch, tmp_path):
     monkeypatch.setenv("ELBO_SET", "set1")
     monkeypatch.setenv("ELBO_CALIBRATION_REPO", str(tmp_path / "not_cloned"))
-    pipeline.run_fake("calibrate-follower", child=["true"])
+    pipeline.run_fake("calibrate-follower", child=recalibrates(ui, "calibrate-follower"))
     pipeline.wait_idle()
     assert "NOT backed up" in pipeline.last_line and "No calibration repository" in pipeline.last_line
     assert not (tmp_path / "not_cloned").exists()
@@ -740,7 +768,7 @@ def test_nothing_reaches_a_stage_during_its_backup(pipeline, ui, monkeypatch, ba
 
     inside, release = threading.Event(), threading.Event()
     monkeypatch.setattr(ui, "backup", lambda *args: (inside.set(), release.wait(10)))
-    pipeline.run_fake("calibrate-follower", child=["true"])
+    pipeline.run_fake("calibrate-follower", child=recalibrates(ui, "calibrate-follower"))
     try:
         assert inside.wait(5)
         for name, request in (("answer", {"text": "y"}), ("stop", {}), ("next_episode", {}), ("teleoperate", {})):
@@ -1603,8 +1631,8 @@ def jinja2_render(template: str, values: dict) -> str:
     return jinja2.Template(template).render(values).replace("\\\n", " ")
 
 
-def test_a_successful_follower_calibration_says_to_align_the_leader(pipeline, backups):
-    pipeline.run_fake("calibrate-follower", child=["true"]); pipeline.wait_idle()
+def test_a_successful_follower_calibration_says_to_align_the_leader(pipeline, ui, backups):
+    pipeline.run_fake("calibrate-follower", child=recalibrates(ui, "calibrate-follower")); pipeline.wait_idle()
     assert pipeline.wait_for_log("press Align leader")
 
 

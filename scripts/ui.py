@@ -116,6 +116,14 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 METRIC = re.compile(r"(?<!\S)(\w+):([0-9.e+-]+)([KMB]?)(?=\s|$)")
 
 
+def record_id(arm: str) -> str | None:
+    """The identity of an arm's calibrator record, or None when there is none that can be read."""
+    try:
+        return calibration_identity(ARMS[arm][1])["id"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def refuse_to_start(message: str) -> None:
     print(message, file=sys.stderr)
     raise SystemExit(CONFIG_EXIT)
@@ -259,6 +267,7 @@ class Pipeline:
         self.stop_lock = threading.Lock()
         self.stop_steps, self.signalled_at = 0, 0.0  # how far Stop has gone with the running stage, and when it last did
         self.backing_up = False  # the calibration stage has ended; its backup is running
+        self.record_before = None  # a calibrate stage's arm record identity when the stage started
         self.network = ""  # the name of a dataset while it is looked for or downloaded before a stage, or its stamp is uploaded after one
         self.network_refusal = ""
         self.version = versions(Path(__file__).parents[1])
@@ -503,6 +512,7 @@ class Pipeline:
             self.close_arms()  # the stage needs both ports and the camera
         self.say(f"$ {' '.join(argv)}")
         self.replaying = (values.get("name"), values.get("episode"))  # for play_recorded
+        self.record_before = record_id(CALIBRATES[stage]) if stage in CALIBRATES else None
         self.pid, self.terminal = pty.fork()
         if self.pid == 0:  # the child: it becomes the stage or exits, never goes on as a copy of this server
             try:
@@ -583,15 +593,19 @@ class Pipeline:
                 except OSError:
                     pass
                 self.terminal = self.pid = None
-                self.backing_up = stage in CALIBRATES and not code
+                # The calibrator can commit and still exit 1 (its last torque-off failed): back up what it wrote, whatever the code.
+                recalibrated = self.backing_up = stage in CALIBRATES and record_id(CALIBRATES[stage]) != self.record_before
                 stopped = self.stopping
-            self.say(f"{stage} ended" + (f" with exit code {os.waitstatus_to_exitcode(code)}" if code else ""),
+            exit_code = os.waitstatus_to_exitcode(code)
+            restore = (": the restore of the previous calibration did not complete; the calibrator's lines above name the joints"
+                       if stage in CALIBRATES and exit_code == 4 else "")
+            self.say(f"{stage} ended" + (f" with exit code {exit_code}{restore}" if code else ""),
                      LogLevel.Error if code else LogLevel.Info)
             if STAGES[stage]:
                 self.check_hold(stage, code, stopped)
-            if stage == "calibrate-follower" and not code:
+            if stage == "calibrate-follower" and recalibrated:
                 self.say("Now press Align leader, so the leader fits the new follower calibration.")
-            if stage in CALIBRATES and not code:  # last, so the status's last line says whether the backup worked
+            if recalibrated:  # last, so the status's last line says whether the backup worked
                 self.back_up(CALIBRATES[stage])
             if stage == "record":  # a recording whose upload failed still carries its calibration
                 self.stamp(self.replaying[0], upload=not code)
