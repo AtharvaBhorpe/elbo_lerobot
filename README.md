@@ -17,7 +17,7 @@ This workspace stands alone: the calibrator and the arm's model come from the [e
 | `robot` | The Raspberry Pi the arm is plugged into (the robot computer) | Motors, camera, LeRobot's control loops, the Foxglove server |
 | `desk` | A laptop that only looks, trains and serves the policy | `foxglove` (starts the Foxglove desktop app, which pixi does not install), `train`, `serve-policy` |
 | `default` | One computer with the arm plugged in that does everything | Both of the above. linux-64 only: the Pi cannot use it, it uses `robot` |
-| `calibrate` | Only the calibrator | LeRobot 0.6.1 (the other three use 0.7.0) |
+| `calibrate` | Only the calibrator | LeRobot 0.6.1 (the other three use 0.7.1) |
 
 On the robot computer, in the order you do it (the `robot` and `calibrate` environments are the ones it needs; `pixi run -e robot update` installs both later):
 
@@ -72,11 +72,13 @@ Set your devices in `local.env`. Git does not track this file. `local.env.exampl
 
 ### Upgrading LeRobot
 
-`lerobot == 0.7.0` and Python 3.12 are pinned. Four other pins in `pixi.toml` depend on the LeRobot version, so check each by hand when it changes:
+`lerobot == 0.7.1` and Python 3.12 are pinned. Four other pins in `pixi.toml` depend on the LeRobot version, so check each by hand when it changes:
 
-- `rustypot == 1.13.1`: the motor layer, pinned to the version the arm ran on before; the same on linux-64 and on the Pi's linux-aarch64.
-- `huggingface-hub == 1.33.0` and `datasets == 5.1.0`: pinned so that the Pi and the laptop read and write the same dataset format: the Pi records and uploads while a laptop downloads and trains.
+- `rustypot == 1.16.0`: the motor layer, the version the ported Elbo calibrator was tested with (LeRobot 0.7.1 allows 1.13.1 up to, not including, 2); the same on linux-64 and on the Pi's linux-aarch64.
+- `huggingface-hub == 1.33.0` and `datasets == 5.2.0`: pinned so that the Pi and the laptop read and write the same dataset format: the Pi records and uploads while a laptop downloads and trains. They are the newest LeRobot 0.7.1 allows on both platforms: huggingface-hub 2 is excluded by `diffusers`, which the `diffusion` extra brings.
 - The `calibrate` environment's `lerobot == 0.6.1`: the calibrator uses a motor call that 0.7.0 removed (`FeetechMotorsBus.broadcast_ping`), and it writes to the motors' memory, so it is not run on any other version.
+
+`foxglove-sdk` (the twin) is bounded by LeRobot too: 0.7.1 allows up to 0.32. The lock holds 0.25.3, the version the twin and the Foxglove layout were used with. Two task flags also depend on LeRobot: `record` passes `--dataset.no_stamp=true` (without it LeRobot appends the date and time to a new dataset's name, and the upload misses `$HF_USER/<name>`), and `train` and `train-resume` pass `--trackio.push_to_hub=false` (see section 4).
 
 ## Use the arm from a laptop
 
@@ -103,7 +105,7 @@ Datasets go from the robot computer to Hugging Face, and the laptop trains from 
 
 ## 1. Calibrate
 
-Both arms use the Elbo calibrator, which runs in its own pixi environment (`calibrate`, on LeRobot 0.6.1: 0.7.0 rewrote the motor layer the calibrator uses). You move each joint by hand to both stops.
+Both arms use the Elbo calibrator, which runs in its own pixi environment (`calibrate`, on LeRobot 0.6.1: 0.7.0 rewrote the motor layer the calibrator uses, and the other environments are on 0.7.1). You move each joint by hand to both stops.
 It switches torque off, so support the arm. It rewrites the motors' stored zero and limits and asks before it does.
 
 ```bash
@@ -198,6 +200,7 @@ pixi run -e desk serve-policy cube_to_bin act
 
 - **Datasets:** `record` writes `datasets/<name>` on the robot computer and uploads it to `$HF_USER/<name>` (log in once with `pixi run -e robot hf auth login`; `HF_USER` is set in `local.env`). A dataset also carries a stamp of the calibration it was recorded with. If the upload fails, the recording stays and the status says it is not uploaded. `pixi run -e robot free-space <name>` deletes the local copy, and only if it is fully uploaded, calibration stamp included (a stamp Hugging Face lacks is uploaded first). When a recording ends, by its episode count or by Stop, the follower goes slack. `replay` and a continued `record` download the dataset again when it is not there. A dataset recorded with another video codec is not continued. `replay` and `rollout` warn when the calibration has changed since the dataset was recorded; they still start.
 - **Train** reads the dataset from Hugging Face; checkpoints go to `outputs/train/<policy>_<name>`. It also takes `diffusion` and `smolvla`. `pixi run -e desk train-dashboard` shows the training curves.
+- **Training curves stay on the laptop.** LeRobot 0.7.1 tracks every run with Trackio and would sync it to a Hugging Face Space of the logged-in account; `train` and `train-resume` pass `--trackio.push_to_hub=false`, so runs stay in Trackio's local database. To put the project on a private Space afterwards (logged in with `pixi run -e desk hf auth login`): `pixi run -e desk trackio sync --project elbo_lerobot --space-id <your account>/elbo-trackio --private`. To sync every run while it trains, change `--trackio.push_to_hub=false` to `true` in both tasks in `pixi.toml`; without `--trackio.space_id` LeRobot then uses the private Space `<your account>/lerobot-trackio`.
 - **Roll out through the policy server.** `serve-policy <name> [policy] [checkpoint]` (policy `act` or `smolvla`, checkpoint `last` by default) listens on the laptop's Tailscale address and prints a request. Paste it beside the Rollout button in Foxglove. The robot computer runs the control loop and asks the laptop for actions. SmolVLA needs the task text: the instruction the dataset was recorded with. Diffusion cannot be rolled out through the policy server. A policy can move a joint at most 5 degrees per step, whatever it asks for.
 > [!WARNING]
 > After a rollout or a replay the follower holds. However it ends (it finished, someone pressed Stop, the laptop or the network was lost), the follower keeps its motors on and holds its position, and the status shows `holding`. Nothing else starts until a person supports the arm and presses Release; that is the only thing that makes a holding follower slack. Stop does not. If the server starts and finds the follower powered, it starts in `holding`. A rollout that never switched the follower on (no policy server answered) leaves it as it was. Support the arm before pressing Release.
@@ -210,15 +213,16 @@ On one computer with the arm plugged in (`default`), the same tasks run without 
 
 Run so far:
 
-- The test suite, on a laptop in the `default`, `robot` and `desk` environments.
-- On the Raspberry Pi 4 (Ubuntu, aarch64): installing the `robot` and `calibrate` environments, importing PyTorch and LeRobot 0.7.0, the calibrator's help text under LeRobot 0.6.1, and the test suite.
+- The test suite, on a laptop in the `default`, `robot` and `desk` environments, with LeRobot 0.7.1.
+- On the Raspberry Pi 4 (Ubuntu, aarch64), with LeRobot 0.7.0, before the move to 0.7.1: installing the `robot` and `calibrate` environments, importing PyTorch and LeRobot, the calibrator's help text under LeRobot 0.6.1, and the test suite. To be repeated with 0.7.1 (the `calibrate` environment's packages did not change).
 
 Not tested yet:
 
+- The Raspberry Pi checks above with LeRobot 0.7.1, rustypot 1.16.0 and datasets 5.2.0.
 - Every stage with the arm plugged into the Raspberry Pi: teleoperate, record at 30 frames per second, replay, rollout and recalibrate.
 - The service at boot, and `update`.
 - Uploading to and downloading from Hugging Face.
-- The policy server with a real checkpoint (ACT and SmolVLA).
+- The policy server with a real checkpoint (ACT and SmolVLA), and training with LeRobot 0.7.1 (runs kept local by Trackio).
 - The hold when the laptop or Wi-Fi is lost during a rollout, the hold after a replay, and the Release button.
 - Stop's SIGTERM and kill, the torque read after a stage that crashed, and stopping the service during a recording.
 - Using the arm from a second laptop, and two laptops at once.
