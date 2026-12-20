@@ -8,6 +8,7 @@ platforms = ["linux-64", "linux-aarch64"]
 python = "3.12.*"
 ffmpeg = ">=7,<9"  # TorchCodec video decoding for recorded datasets
 pytest = ">=8,<9"
+evdev = "2.0.0.*"  # prebuilt: the PyPI package needs a compiler and kernel headers, which the Pi has not (pynput needs it)
 
 [pypi-dependencies]
 # The same LeRobot version as so_arm_lerobot, so both workspaces share downloaded packages. Each environment adds its own extras.
