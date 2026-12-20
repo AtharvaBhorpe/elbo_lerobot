@@ -13,12 +13,16 @@ pytest = ">=8,<9"
 # The same LeRobot version as so_arm_lerobot, so both workspaces share downloaded packages. Each environment adds its own extras.
 lerobot = { version = "==0.7.0", extras = ["core_scripts", "remote"] }
 foxglove-sdk = ">=0.25,<1"  # live 3D twin of both arms in the Foxglove app
+# The versions the arm was tested with; they must be the same on linux-64 and linux-aarch64 (the Pi records and uploads).
+huggingface-hub = "==1.33.0"
+datasets = "==5.1.0"
 
 # Two roles. `robot` runs on the Raspberry Pi next to the arm (motors, camera, control loops, the Foxglove server).
 # `desk` runs on the laptop (Foxglove app, training). `default` has both, for one machine that does everything.
 [feature.arm.pypi-dependencies]
 lerobot = { version = "==0.7.0", extras = ["feetech"] }
 lerobot_robot_elbo = { path = "plugin", editable = true }  # the elbo_follower and elbo_leader types
+rustypot = "==1.13.1"  # the motor layer, as tested; the same on linux-64 and linux-aarch64
 
 [feature.gpu]
 platforms = ["linux-64"]
