@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import time
+from importlib.resources import files
 from multiprocessing.connection import Client
 from pathlib import Path
 
@@ -31,7 +32,7 @@ RELAY_SOCKET = f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/elbo_twin.sock"  # 
 
 
 def follower_record_path() -> Path:
-    return Path(os.environ["ELBO_ROS_WS"]) / "config/hardware/elbo.json"
+    return Path(os.environ["ELBO_CALIBRATION_DIR"]) / "elbo_tool" / "elbo.json"
 
 
 def load_record(path: Path) -> dict:
@@ -57,8 +58,8 @@ def lerobot_to_ticks(values: dict[str, float], calibration: dict) -> dict[str, f
 
 
 def _asset(uri: str) -> bytes | None:
-    """Serve the Elbo model and its meshes from the Elbo ROS workspace."""
-    root = (Path(os.environ["ELBO_ROS_WS"]) / "src/elbo_description").resolve()
+    """Serve the Elbo model and its meshes from the installed elbo_description package."""
+    root = Path(str(files("elbo_description"))).resolve()
     if uri == MODEL_URL:  # the exported model names its meshes by relative path; Foxglove fetches package:// URLs
         text = (root / "urdf/elbo.sim.urdf").read_text()
         text = text.replace('filename="../meshes/', 'filename="package://elbo_description/meshes/')

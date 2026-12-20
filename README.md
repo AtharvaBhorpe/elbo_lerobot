@@ -10,13 +10,7 @@ LeRobot has no Elbo class, so `plugin/` adds two: `elbo_follower` and `elbo_lead
 
 ## Setup
 
-This workspace needs the Elbo ROS workspace next to it, because that workspace owns the calibrator:
-
-```bash
-git clone --recurse-submodules https://github.com/AtharvaBhorpe/elbo ~/Projects/elbo
-```
-
-Then, in this folder:
+This workspace stands alone: the calibrator and the arm's model come from the [elbo](https://github.com/AtharvaBhorpe/elbo) repository as one pinned pixi dependency (`elbo-description`), so no clone of it is needed. In this folder:
 
 ```bash
 pixi install
@@ -34,7 +28,7 @@ Set your devices in `local.env`. Git does not track this file.
 | `ELBO_CAMERAS` | Optional: more cameras or another resolution | |
 | `ELBO_FOXGLOVE_LAYOUT` | Id of the **Elbo twin** layout in your Foxglove account | Import `foxglove/elbo_twin.json` in Foxglove |
 
-`ELBO_ROS_WS` (default `~/Projects/elbo`) and `ELBO_TWIN` are set under `[activation.env]` in `pixi.toml`.
+`ELBO_CALIBRATION_DIR` (default `calibration/` in this folder) and `ELBO_TWIN` are set under `[activation.env]` in `pixi.toml`.
 
 > [!WARNING]
 > Check which board is the follower before anything moves:
@@ -47,7 +41,7 @@ Set your devices in `local.env`. Git does not track this file.
 
 ## 1. Calibrate
 
-Both arms use the calibrator of the Elbo ROS workspace. You move each joint by hand to both stops.
+Both arms use the Elbo calibrator, which runs in its own pixi environment (`calibrate`, on LeRobot 0.6.1: 0.7.0 rewrote the motor layer the calibrator uses). You move each joint by hand to both stops.
 It switches torque off, so support the arm. It rewrites the motors' stored zero and limits and asks before it does.
 
 ```bash
@@ -58,8 +52,8 @@ pixi run calibrate-follower
 pixi run calibrate-leader
 ```
 
-- The follower's result is stored in `~/Projects/elbo/config/hardware/`. ROS, MoveIt and LeRobot all read it, so a dataset stays valid when you later use the arm from ROS.
-- The leader's result is stored in `calibration/`. The second step of `calibrate-leader` aligns the leader to the follower, so the same pose on both arms gives the same joint angles.
+- The follower's result is stored in `calibration/elbo_tool/` (`elbo.json` and its ROS files). Copy it to the `elbo` ROS workspace's `config/hardware/` if you also use the arm from ROS.
+- The leader's result is stored in `calibration/elbo_tool/leader.json` and `calibration/leader.json`. The second step of `calibrate-leader` aligns the leader to the follower, so the same pose on both arms gives the same joint angles.
 - Calibrate the follower first. After calibrating the follower again, run `pixi run align-leader`.
 - Old datasets and policies do not fit a follower that was calibrated again.
 

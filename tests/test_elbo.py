@@ -94,8 +94,9 @@ def test_twin_angles_match_the_calibrator_and_lerobot(tmp_path, monkeypatch):
     assert radians["gripper"] == pytest.approx(1444 * RAD_PER_TICK)
 
 
-def test_twin_serves_the_model_with_fetchable_meshes():
+def test_twin_serves_the_model_with_fetchable_meshes(monkeypatch):
     pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
+    monkeypatch.delenv("ELBO_ROS_WS", raising=False)
     from lerobot_robot_elbo.twin import MODEL_URL, _asset
 
     model = _asset(MODEL_URL).decode()
@@ -144,3 +145,23 @@ def test_training_line_gives_numbers(ui):
     line = "INFO 2026-12-17 21:11:54 ot_train.py:894 step:2K smpl:16K loss:6.408 lr:1.0e-05 smp/s:34"
     assert ui.metrics(line) == {"step": 2000.0, "smpl": 16000.0, "loss": 6.408, "lr": 1e-05}
     assert ui.metrics("INFO Creating policy") is None
+
+
+def test_nothing_points_at_the_ros_workspace():
+    root = Path(__file__).parent.parent
+    for name in ("pixi.toml", "scripts/local_env.sh", "plugin/lerobot_robot_elbo/twin.py", "scripts/ui.py"):
+        text = (root / name).read_text()
+        assert "ELBO_ROS_WS" not in text and "Projects/elbo/" not in text and "PYTHONPATH" not in text
+
+
+def test_the_calibrator_runs_in_its_own_environment(ui):
+    for name in ("calibrate-follower", "calibrate-leader"):
+        assert "pixi run -e calibrate python -m elbo_description.calibrate" in ui.task_table()[name]["cmd"]
+
+
+def test_follower_record_is_read_from_this_workspace(monkeypatch, tmp_path):
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
+    from lerobot_robot_elbo import twin
+
+    monkeypatch.setenv("ELBO_CALIBRATION_DIR", str(tmp_path))
+    assert twin.follower_record_path() == tmp_path / "elbo_tool" / "elbo.json"

@@ -23,6 +23,17 @@ datasets = "==5.1.0"
 lerobot = { version = "==0.7.0", extras = ["feetech"] }
 lerobot_robot_elbo = { path = "plugin", editable = true }  # the elbo_follower and elbo_leader types
 rustypot = "==1.13.1"  # the motor layer, as tested; the same on linux-64 and linux-aarch64
+# The arm's model and meshes (the twin) and the calibrator, from the elbo repository at a pinned commit.
+elbo-description = { git = "https://github.com/AtharvaBhorpe/elbo.git", rev = "af5bc5ff6aa45a8bd83d21e1e46e26319aa4b845", subdirectory = "src/elbo_description" }
+
+# The calibrator writes servo memory and has only run on LeRobot 0.6.1: 0.7.0 rewrote the motor layer
+# (FeetechMotorsBus.broadcast_ping is gone). It is not ported; the calibrate tasks run it in this environment.
+[feature.calibrate.dependencies]
+python = "3.12.*"
+
+[feature.calibrate.pypi-dependencies]
+lerobot = { version = "==0.6.1", extras = ["feetech"] }
+elbo-description = { git = "https://github.com/AtharvaBhorpe/elbo.git", rev = "af5bc5ff6aa45a8bd83d21e1e46e26319aa4b845", subdirectory = "src/elbo_description" }
 
 [feature.gpu]
 platforms = ["linux-64"]
@@ -34,6 +45,7 @@ lerobot = { version = "==0.7.0", extras = ["training", "diffusion", "smolvla"] }
 default = { features = ["arm", "gpu"], solve-group = "main" }
 robot = { features = ["arm"], solve-group = "main" }
 desk = { features = ["gpu"], solve-group = "main" }
+calibrate = { features = ["calibrate"], no-default-feature = true }
 
 # The devices of your machine (the two controller boards, the wrist camera, the Foxglove layout) are set in
 # `local.env`, which Git does not track: copy `local.env.example`. scripts/local_env.sh loads it.
@@ -42,7 +54,7 @@ scripts = ["scripts/local_env.sh"]
 
 # Everything else that names another folder is set once here.
 [activation.env]
-ELBO_ROS_WS = "$HOME/Projects/elbo"  # the Elbo ROS workspace: it owns the calibrator and the follower's calibration
+ELBO_CALIBRATION_DIR = "$PIXI_PROJECT_ROOT/calibration"  # both arms' calibration (not tracked by Git)
 ELBO_TWIN = "1"  # the follower shows itself in the Foxglove app (through `pixi run ui` when that runs); "0" turns that off
 
 [tasks.test]
@@ -58,24 +70,24 @@ args = [{ arg = "arm", default = "follower" }]
 cmd = "python scripts/check_arm.py {{ arm }}"
 description = "Ping motors 1-7 and print their positions; read-only (arg: follower, leader or a port)"
 
-# Both arms are calibrated by the Elbo ROS workspace's calibrator: each joint is moved by hand to both
+# Both arms are calibrated by the Elbo calibrator (the elbo-description package, run in the calibrate environment): each joint is moved by hand to both
 # stops. It rewrites the motors' stored zero and limits and asks before it does.
 [feature.arm.tasks.calibrate-follower]
-cmd = "PYTHONPATH=$ELBO_ROS_WS/src/elbo_description python -m elbo_description.calibrate --port $ELBO_FOLLOWER_PORT --robot-id elbo --calibration-dir $ELBO_ROS_WS/config/hardware"
-description = "Calibrate the follower; the result is stored in the Elbo ROS workspace and shared with ROS and MoveIt"
+cmd = "pixi run -e calibrate python -m elbo_description.calibrate --port $ELBO_FOLLOWER_PORT --robot-id elbo --calibration-dir $ELBO_CALIBRATION_DIR/elbo_tool"
+description = "Calibrate the follower; the result is stored in calibration/elbo_tool"
 
 [feature.arm.tasks.calibrate-leader]
-cmd = """PYTHONPATH=$ELBO_ROS_WS/src/elbo_description python -m elbo_description.calibrate --port $ELBO_LEADER_PORT --robot-id leader --calibration-dir $PIXI_PROJECT_ROOT/calibration/elbo_tool \
-  && python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT calibration/elbo_tool/leader.json $ELBO_ROS_WS/config/hardware/elbo.json calibration/leader.json"""
+cmd = """pixi run -e calibrate python -m elbo_description.calibrate --port $ELBO_LEADER_PORT --robot-id leader --calibration-dir $ELBO_CALIBRATION_DIR/elbo_tool \
+  && python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT calibration/elbo_tool/leader.json $ELBO_CALIBRATION_DIR/elbo_tool/elbo.json calibration/leader.json"""
 description = "Calibrate the leader, then align it to the follower (calibrate the follower first)"
 
 [feature.arm.tasks.align-leader]
-cmd = "python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT calibration/elbo_tool/leader.json $ELBO_ROS_WS/config/hardware/elbo.json calibration/leader.json"
+cmd = "python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT calibration/elbo_tool/leader.json $ELBO_CALIBRATION_DIR/elbo_tool/elbo.json calibration/leader.json"
 description = "Re-align the leader after the follower was calibrated again (stop teleoperate first)"
 
-# The follower's LeRobot calibration is copied fresh from the Elbo ROS workspace on each run.
+# The follower's LeRobot calibration is copied fresh from the calibrator's record on each run.
 [feature.arm.tasks._follower-calibration]
-cmd = "python scripts/elbo_calibration.py follower $ELBO_ROS_WS/config/hardware/elbo.json .calibration/follower.json"
+cmd = "python scripts/elbo_calibration.py follower $ELBO_CALIBRATION_DIR/elbo_tool/elbo.json .calibration/follower.json"
 
 # The wrist camera drops to ~15 fps under auto exposure unless dynamic frame rate is off; the setting
 # resets on replug. v4l2-ctl comes from the system (v4l-utils).
