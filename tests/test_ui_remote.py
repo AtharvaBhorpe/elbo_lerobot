@@ -1,7 +1,9 @@
 """The Foxglove server as the Pi runs it: bound to a chosen address, one stage at a time, no motor written while idle."""
 
 import json
+import shlex
 import shutil
+import sys
 import threading
 import tomllib
 from pathlib import Path
@@ -368,7 +370,7 @@ def test_record_continues_a_dataset_that_exists_here_or_on_the_hub(pipeline, ui,
     assert pipeline.requests.get()[1]["resume"] is found
 
 
-@pytest.mark.parametrize("stage, request_fields", [("replay", {"episode": "0"}), ("record", {}), ("rollout", {})])
+@pytest.mark.parametrize("stage, request_fields", [("replay", {"episode": "0"}), ("record", {}), ("rollout", {"server": "laptop"})])
 def test_another_calibration_warns_and_still_starts(pipeline, ui, monkeypatch, datasets, stage, request_fields):
     make_dataset(datasets, "cube", stamp="aaaaaaaa")
     monkeypatch.setattr(ui, "ensure_local", lambda name, on_download=None: True)
@@ -544,3 +546,197 @@ def test_a_download_in_staging_is_not_listed_as_a_dataset(pipeline, ui, monkeypa
     pipeline.pipeline.refresh_pushed()
     pipeline.refresher.join()
     assert list(pipeline.status_message()["datasets"]) == ["cube"] and list(pipeline.pushed) == ["cube"]
+
+
+# --- rollout with the policy on a laptop, and the follower held when it goes away ---
+
+HOLDING = "The rollout ended on its own. The follower is holding its position. Support it, then press Stop."
+WRITES = {"disable_torque", "enable_torque", "write", "sync_write"}
+
+
+def test_rollout_that_dies_leaves_the_arm_held(pipeline, fake_bus):
+    pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
+    assert pipeline.holding and "disable_torque" not in fake_bus.calls
+    assert pipeline.status_message()["stage"] == "holding"
+    assert pipeline.status_message()["holding"] is True and pipeline.wait_for_log(HOLDING)
+
+
+def test_stop_releases_a_held_arm(pipeline, fake_bus):
+    pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
+    pipeline.call("stop", {})
+    assert not pipeline.holding and "disable_torque" in fake_bus.calls
+    assert pipeline.status_message()["stage"] == "idle" and pipeline.status_message()["holding"] is False
+
+
+def test_nothing_starts_while_holding(pipeline):
+    pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
+    with pytest.raises(RuntimeError, match="holding"):
+        pipeline.call("teleoperate", {})
+
+
+def test_rollout_that_finishes_releases_the_arm(pipeline, fake_bus):
+    pipeline.run_fake("rollout", child=["true"]); pipeline.wait_idle()
+    assert not pipeline.holding and "disable_torque" in fake_bus.calls
+
+
+def test_diffusion_is_refused_for_rollout(ui):
+    with pytest.raises(ValueError, match="Diffusion cannot run"):
+        ui.arguments("rollout", {"name": "x", "policy": "diffusion", "server": "laptop"})
+
+
+def test_the_refusal_while_holding_says_what_to_do(pipeline, monkeypatch):
+    monkeypatch.setenv("PIXI_ENVIRONMENT_NAME", "default")  # every stage is available
+    pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
+    for stage, request in (("train", {"name": "x"}), ("rollout", {"name": "x", "server": "laptop"})):
+        with pytest.raises(RuntimeError, match="holding.*Support it, then press Stop"):
+            pipeline.call(stage, request)
+    assert pipeline.requests.qsize() == 0 and not pipeline.pending
+
+
+def test_a_rollout_stopped_by_a_person_is_released_whatever_its_exit_code(pipeline, fake_bus):
+    pipeline.run_fake("rollout", child=["sh", "-c", "trap 'exit 3' INT; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
+    assert pipeline.wait_for_log("trap set")  # Ctrl-C once the trap is set (the logged command line does not contain these words)
+    pipeline.call("stop", {})
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log("rollout ended with exit code 3")
+    assert not pipeline.holding and "disable_torque" in fake_bus.calls
+
+
+def test_other_stages_that_fail_do_not_hold(pipeline, fake_bus):
+    pipeline.run_fake("teleoperate", child=["false"]); pipeline.wait_idle()
+    assert not pipeline.holding and "disable_torque" not in fake_bus.calls
+
+
+def test_a_release_that_fails_keeps_holding_and_stop_can_be_pressed_again(pipeline, fake_bus):
+    pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
+    fake_bus.failures["disable_torque"] = ConnectionError("motor ID 3 did not answer")
+    with pytest.raises(RuntimeError, match="still holding"):
+        pipeline.call("stop", {})
+    assert pipeline.holding and pipeline.status_message()["stage"] == "holding"
+    assert pipeline.wait_for_log("motor ID 3 did not answer")
+    del fake_bus.failures["disable_torque"]
+    pipeline.call("stop", {})
+    assert not pipeline.holding
+
+
+def test_a_rollout_whose_release_fails_stays_held(pipeline, fake_bus):
+    fake_bus.failures["connect"] = ConnectionError("Could not connect on port '/dev/null'")
+    pipeline.run_fake("rollout", child=["true"]); pipeline.wait_idle()
+    assert pipeline.holding and pipeline.status_message()["stage"] == "holding"
+
+
+def test_release_takes_the_port_from_the_idle_view_and_writes_only_the_torque(pipeline, fake_bus):
+    pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
+    pipeline.show_arms()  # the idle view reads both arms while the follower holds: nothing is written
+    assert not set(fake_bus.calls) & WRITES and pipeline.buses
+    pipeline.call("stop", {})
+    assert pipeline.buses == {}  # the idle view let go of the port first; it opens it again on its next frame
+    assert set(fake_bus.calls) & WRITES == {"disable_torque"}
+    assert [kwargs for name, _, kwargs in fake_bus.call_args if name == "disconnect"] == [{"disable_torque": False}] * 3
+
+
+@pytest.fixture
+def follower_powered(fake_bus):
+    fake_bus.torque = 1
+
+
+@pytest.fixture
+def follower_unreadable(fake_bus):
+    fake_bus.failures["sync_read"] = ConnectionError("Failed to sync read 'Torque_Enable'")
+
+
+def test_a_server_that_starts_beside_a_powered_follower_holds(follower_powered, pipeline):
+    assert pipeline.holding and pipeline.status_message()["stage"] == "holding" and pipeline.last_line == HOLDING
+    assert [name for name, _, _ in pipeline.startup_calls] == ["connect", "sync_read", "disconnect"]  # one read, nothing written
+    assert pipeline.startup_calls[1][1] == ("Torque_Enable",) and pipeline.startup_calls[2][2] == {"disable_torque": False}
+    with pytest.raises(RuntimeError, match="holding"):
+        pipeline.call("teleoperate", {})
+
+
+def test_a_server_that_starts_beside_a_slack_follower_does_not_hold(pipeline):
+    assert not pipeline.holding and pipeline.status_message()["stage"] == "idle"
+
+
+def test_a_follower_that_cannot_be_read_at_start_is_not_held(follower_unreadable, pipeline):
+    assert not pipeline.holding
+
+
+def test_the_status_goes_out_while_holding(pipeline, monkeypatch):
+    pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
+    sent = []
+    monkeypatch.setattr(pipeline.pipeline, "publish_status", lambda: sent.append(pipeline.status_message()))
+    monkeypatch.setattr(pipeline.pipeline, "requests", FirstEmptyThenStop())
+    pipeline.loop()
+    assert sent and sent[-1]["stage"] == "holding"
+
+
+class FirstEmptyThenStop:
+    """A request queue for one turn of the main loop: the second look at it ends the loop as Ctrl-C would."""
+
+    def __init__(self):
+        self.looks = 0
+
+    def empty(self):
+        self.looks += 1
+        if self.looks > 1:
+            raise KeyboardInterrupt
+        return True
+
+
+def test_rollout_asks_the_laptop_and_holds_on_disconnect():
+    cmd = _task("rollout")
+    for flag in ("--inference.type=remote", "--inference.endpoint=tcp/{{ server }}:7447", "--inference.deployment={{ policy }}_{{ name }}",
+                 "--inference.semantics=elbo-follower-degrees-v1", "--inference.encoding=jpeg",
+                 "--robot.disable_torque_on_disconnect=false", "--robot.max_relative_target=5", "--return_to_initial_position=false"):
+        assert flag in cmd
+    assert "--policy." not in cmd and "checkpoint" not in cmd
+    assert (ROOT / "pixi.toml").read_text().count("max_relative_target=5") == 1
+
+
+def test_the_laptop_task_fills_the_template_and_serves_it():
+    manifest = tomllib.loads((ROOT / "pixi.toml").read_text())
+    task = manifest["feature"]["gpu"]["tasks"]["serve-policy"]
+    assert [(item["arg"], item.get("default")) for item in task["args"]] == [("name", None), ("policy", "act"), ("checkpoint", "last")]
+    assert task["cmd"] == "python scripts/serve_policy.py {{ name }} {{ policy }} {{ checkpoint }}"
+    assert "elbo-follower-degrees-v1" in (ROOT / "deploy/policy_server.yaml").read_text()
+
+
+def test_rollout_without_a_local_copy_reads_the_stamp_from_the_hub(pipeline, ui, monkeypatch, datasets):
+    asked = []
+    monkeypatch.setattr(ui, "hub_calibration", lambda name: asked.append(name) or "aaaaaaaa")  # the local copy was freed
+    pipeline.call("rollout", {"name": "cube", "server": "laptop"})
+    assert pipeline.wait_for_log(f"cube was recorded with calibration aaaaaaaa; the follower now has {follower_id(pipeline)}. Motion may be offset.")
+    assert wait_until(lambda: pipeline.requests.qsize() == 1, 5) and asked == ["cube"]
+
+
+def test_a_local_copy_is_not_looked_up_on_the_hub(pipeline, ui, monkeypatch, datasets):
+    make_dataset(datasets, "cube", stamp=follower_id(pipeline))
+    monkeypatch.setattr(ui, "hub_calibration", lambda name: pytest.fail("asked the Hub"))
+    pipeline.call("rollout", {"name": "cube", "server": "laptop"})
+    assert wait_until(lambda: pipeline.requests.qsize() == 1, 5) and not any("Motion may be offset" in line for line in pipeline.lines)
+
+
+@pytest.mark.parametrize("policy", ["act", "smolvla"])
+def test_the_rollout_command_is_one_the_installed_lerobot_accepts(policy, monkeypatch):
+    """The task rendered as pixi renders it, then read as `lerobot-rollout` reads it: no robot, no network."""
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
+    import draccus
+    import jinja2
+    import lerobot.scripts.lerobot_rollout  # noqa: F401  registers the camera and robot types as the command does
+    from lerobot.rollout.configs import RolloutConfig
+
+    values = {"name": "pi_first", "server": "100.64.0.9", "policy": policy, "task": "Pick up the cube", "duration": "60", "display": "false"}
+    line = jinja2.Template(_task("rollout")).render(values).replace("\\\n", " ")
+    line = line.replace("$ELBO_FOLLOWER_PORT", "/dev/null").replace(
+        "$ELBO_CAMERAS", "{wrist: {type: opencv, index_or_path: /dev/null, width: 640, height: 480, fps: 30, fourcc: MJPG}}")
+    program, *args = shlex.split(line)
+    monkeypatch.setattr(sys, "argv", [program, *args])  # LeRobot looks at the command line for --policy.path
+    config = draccus.parse(RolloutConfig, args=args)
+    assert program == "lerobot-rollout" and config.policy is None and config.device is None
+    remote = config.inference
+    assert (remote.type, remote.endpoint, remote.deployment) == ("remote", "tcp/100.64.0.9:7447", f"{policy}_pi_first")
+    assert (remote.semantics, remote.encoding, remote.handshake_timeout_s, remote.action_starvation_grace_s) == ("elbo-follower-degrees-v1", "jpeg", 10.0, 1.0)
+    assert config.robot.type == "elbo_follower" and config.robot.disable_torque_on_disconnect is False
+    assert config.robot.max_relative_target == 5.0 and type(config.robot.max_relative_target) is float  # LeRobot clips only with a float
+    assert config.return_to_initial_position is False
+    assert config.rename_map == ({"observation.images.wrist": "observation.images.camera1"} if policy == "smolvla" else {})

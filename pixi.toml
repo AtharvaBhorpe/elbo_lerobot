@@ -221,26 +221,37 @@ description = "Continue an interrupted training run from its last checkpoint (ar
 cmd = "trackio show --project elbo_lerobot"
 description = "Open the Trackio dashboard with training curves"
 
+# The policy server for the Pi's rollout: fills deploy/policy_server.yaml for one checkpoint and listens on this computer's
+# Tailscale address (`tailscale ip -4`, read when it starts), port 7447. Prints the request to paste beside the Rollout button.
+[feature.gpu.tasks.serve-policy]
+args = [{ arg = "name" }, { arg = "policy", default = "act" }, { arg = "checkpoint", default = "last" }]
+cmd = "python scripts/serve_policy.py {{ name }} {{ policy }} {{ checkpoint }}"
+description = "Serve a trained policy to the robot computer's rollout (args: name, policy=act|smolvla, checkpoint)"
+
+# The policy runs on a laptop: `pixi run -e desk serve-policy <name> [policy]` there prints the request for the Rollout
+# button, with `server`, the laptop's Tailscale address. Diffusion cannot run that way (refused by the Foxglove server).
+# The follower is left holding where it is when the rollout ends (torque on, no move back to the start): the Foxglove
+# server releases it when the rollout finished or was stopped, and keeps it held when the laptop or the network went away
+# (scripts/ui.py). A policy moves a joint at most 5 degrees (gripper: 5 % of travel) per step, whatever it asks for.
 # SmolVLA reads the task text: pass the instruction the dataset was recorded with.
-# Diffusion samples with DDIM in 10 steps instead of the 100 it was trained with, so the arm does not pause.
 [feature.arm.tasks.rollout]
 args = [
   { arg = "name" },
+  { arg = "server" },
   { arg = "policy", default = "act" },
   { arg = "task", default = "" },
   { arg = "duration", default = "60" },
-  { arg = "checkpoint", default = "last" },
   { arg = "display", default = "true" },
 ]
 depends-on = ["_follower-calibration", "_camera-setup"]
 cmd = """lerobot-rollout --strategy.type=base \
-  --policy.path=outputs/train/{{ policy }}_{{ name }}/checkpoints/{{ checkpoint }}/pretrained_model \
+  --inference.type=remote --inference.endpoint=tcp/{{ server }}:7447 --inference.deployment={{ policy }}_{{ name }} \
+  --inference.semantics=elbo-follower-degrees-v1 --inference.encoding=jpeg \
   --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
   "--robot.cameras=$ELBO_CAMERAS" \
+  --robot.disable_torque_on_disconnect=false --robot.max_relative_target=5 --return_to_initial_position=false \
 {% if policy == 'smolvla' %}\
   --rename_map='{"observation.images.wrist": "observation.images.camera1"}' \
-{% elif policy == 'diffusion' %}\
-  --policy.noise_scheduler_type=DDIM --policy.num_inference_steps=10 \
 {% endif %}\
   --task='{{ task }}' --duration={{ duration }} --display_data={{ display }}"""
-description = "Run a trained policy on the follower (args: name, policy, task, duration, checkpoint)"
+description = "Run a policy served by a laptop on the follower (args: name, server, policy=act|smolvla, task, duration)"

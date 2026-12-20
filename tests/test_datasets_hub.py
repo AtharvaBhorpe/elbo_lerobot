@@ -210,3 +210,39 @@ def test_the_download_callback_runs_only_when_there_is_something_to_download(tmp
     monkeypatch.setattr(datasets_hub, "repo_exists", lambda repo, repo_type: True)
     monkeypatch.setattr(datasets_hub, "snapshot_download", lambda repo, repo_type, local_dir: write_info(Path(local_dir), 1))
     assert datasets_hub.ensure_local("cube", tmp_path, on_download=lambda: calls.append(1)) and calls == [1]
+
+
+def test_the_stamp_is_read_from_the_hub_fresh(monkeypatch):
+    def fake_download(repo_id, filename, repo_type, local_dir, force_download):
+        assert (repo_id, filename, repo_type) == ("someone/cube", "meta/elbo_calibration.json", "dataset") and force_download
+        stamp_dataset(Path(local_dir), "aaaaaaaa")
+        return str(Path(local_dir) / filename)
+
+    monkeypatch.setattr(datasets_hub, "hf_hub_download", fake_download)
+    assert datasets_hub.hub_calibration("cube") == "aaaaaaaa"
+
+
+@pytest.mark.parametrize("failure", [OSError("no network"), not_found()])
+def test_a_hub_stamp_that_cannot_be_read_is_none(monkeypatch, failure):
+    def broken(**kwargs):
+        raise failure
+
+    monkeypatch.setattr(datasets_hub, "hf_hub_download", broken)
+    assert datasets_hub.hub_calibration("cube") is None
+
+
+def test_a_hub_stamp_needs_an_account_and_a_good_name_and_never_raises(monkeypatch):
+    monkeypatch.setattr(datasets_hub, "hf_hub_download", lambda **kwargs: pytest.fail("the Hub was called"))
+    assert datasets_hub.hub_calibration("../up") is None
+    monkeypatch.delenv("HF_USER")
+    assert datasets_hub.hub_calibration("cube") is None
+
+
+def test_a_damaged_hub_stamp_is_none(monkeypatch):
+    def fake_download(repo_id, filename, repo_type, local_dir, force_download):
+        (Path(local_dir) / "meta").mkdir(parents=True)
+        (Path(local_dir) / filename).write_text("{")
+        return str(Path(local_dir) / filename)
+
+    monkeypatch.setattr(datasets_hub, "hf_hub_download", fake_download)
+    assert datasets_hub.hub_calibration("cube") is None

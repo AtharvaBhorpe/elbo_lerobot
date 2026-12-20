@@ -119,6 +119,34 @@ def test_twin_refuses_a_path_outside_the_package(monkeypatch, tmp_path):
     assert twin._asset("package://elbo_description/../secret.txt") is None
 
 
+def test_rollout_limits_reach_the_follower(tmp_path):
+    """The rollout's --robot.max_relative_target and --robot.disable_torque_on_disconnect, as LeRobot's SO follower applies them.
+
+    The command line gives the limit as a float (test_ui_remote checks that): LeRobot refuses an int when it clips."""
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
+    from lerobot_robot_elbo import MOTOR_IDS, ElboFollower, ElboFollowerConfig
+
+    class Bus:  # every joint at 0 degrees; keeps what is written
+        is_connected = True
+
+        def sync_read(self, register, num_retry=0):
+            return {name: 0.0 for name in MOTOR_IDS}
+
+        def sync_write(self, register, values):
+            self.written = (register, values)
+
+        def disconnect(self, disable_torque):
+            self.torque_off = disable_torque
+
+    config = ElboFollowerConfig(port="/dev/null", id="test", calibration_dir=tmp_path, max_relative_target=5.0, disable_torque_on_disconnect=False)
+    follower = ElboFollower(config)
+    follower.bus = Bus()
+    assert follower.send_action({f"{name}.pos": 40.0 for name in MOTOR_IDS}) == {f"{name}.pos": 5.0 for name in MOTOR_IDS}
+    assert follower.bus.written == ("Goal_Position", {name: 5.0 for name in MOTOR_IDS})
+    follower.disconnect()
+    assert follower.bus.torque_off is False  # the follower keeps holding; the Foxglove server decides when it goes slack
+
+
 def test_negative_servo_reading_is_wrapped():
     pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
     from lerobot_robot_elbo.twin import ticks_to_radians
@@ -141,6 +169,7 @@ def test_button_requests_become_pixi_commands(ui, monkeypatch, tmp_path):
     assert argv("record", {"name": "cube", "private": "true"})[-1] == "true"
     assert argv("train", {"name": "cube"}) == ["train", "cube", "act", ""]
     assert argv("teleoperate", {}) == ["teleoperate"]
+    assert argv("rollout", {"name": "cube", "server": "laptop"}) == ["rollout", "cube", "laptop", "act", "", "60", "false"]
     with pytest.raises(ValueError, match="nme"):
         argv("replay", {"nme": "cube"})
     with pytest.raises(ValueError, match="resume"):  # the UI decides it

@@ -1,0 +1,35 @@
+# The laptop's policy server for one trained policy: a lerobot.remote_inference ServerConfig for `lerobot-policy-server`.
+# `pixi run -e desk serve-policy <name> [policy] [checkpoint]` (scripts/serve_policy.py) fills in the deployment, the
+# checkpoint and the camera name, writes the result to outputs/serve/<policy>_<name>.yaml and gives the address to listen
+# on (`--zenoh.listen_endpoints`) on the command line: nothing here names a computer.
+#
+# The features are what the checkpoint was trained on and what the Pi sends: the follower's seven positions in degrees
+# (gripper: 0 to 100 % of its travel) and the wrist camera at 640x480. The semantics string is the same in the Pi's
+# `rollout` task; the server refuses a robot that names another one.
+deployment: ${deployment}
+model:
+  repo_or_path: ${checkpoint}
+  device: cuda
+execution:
+  action_fps: 30
+semantics: elbo-follower-degrees-v1
+robot_type: elbo_follower
+features:
+  - name: observation.state
+    shape: [7]
+    dtype: float32
+    kind: tensor
+    names: [joint_1.pos, joint_2.pos, joint_3.pos, joint_4.pos, joint_5.pos, joint_6.pos, gripper.pos]
+    semantics: elbo-follower-degrees-v1
+  - name: observation.images.${camera}
+    shape: [480, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: elbo-follower-degrees-v1
+action_feature:
+  name: action
+  shape: [7]
+  dtype: float32
+  kind: tensor
+  names: [joint_1.pos, joint_2.pos, joint_3.pos, joint_4.pos, joint_5.pos, joint_6.pos, gripper.pos]
+  semantics: elbo-follower-degrees-v1

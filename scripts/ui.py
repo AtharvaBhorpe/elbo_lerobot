@@ -8,6 +8,8 @@ A button in the Foxglove layout calls a service here, which runs the same pixi t
   /pipeline/next_episode  /pipeline/redo_episode  /pipeline/stop
 
 The stage's output goes to /pipeline/log, its state to /pipeline/status, training numbers to /train/metrics.
+A rollout that ends on its own (the laptop that serves the policy went away) leaves the follower holding its position;
+nothing starts until a person supports it and presses Stop, which makes it slack.
 
 Usage: pixi run ui
 """
@@ -38,8 +40,9 @@ from foxglove.websocket import Capability, Service
 from lerobot_robot_elbo import elbo_bus
 from lerobot_robot_elbo.twin import RELAY_SOCKET, Twin, follower_record_path, load_record, ticks_to_radians
 from backup_calibration import backup, calibration_repo, calibration_set
-from datasets_hub import DATASETS, ensure_local, is_pushed, require_account, upload_stamp
+from datasets_hub import DATASETS, ensure_local, hub_calibration, is_pushed, require_account, upload_stamp
 from robot_state import STAMP, calibration_identity, dataset_calibration, stamp_dataset, versions, video_codec
+from serve_policy import check_policy
 
 # stage: does it use the arms. A stage's request fields and their defaults are its pixi task's arguments.
 STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "rollout": True,
@@ -49,6 +52,7 @@ NEEDS_ACCOUNT = {"record", "replay", "rollout", "train"}  # stages whose task na
 PREPARED = {"record", "replay", "rollout"}  # stages that look at a dataset before they start (see Pipeline.prepare)
 UPLOAD_TIMEOUT = 60  # seconds the upload of a calibration stamp may take
 PROMPT_WAIT = 0.3  # seconds of silence after which an unfinished line (a question from `input()`) is shown
+HOLDING = "The rollout ended on its own. The follower is holding its position. Support it, then press Stop."
 
 
 def task_table() -> dict:
@@ -98,6 +102,8 @@ def arguments(stage: str, request: dict) -> dict:
         values["resume"] = False  # Pipeline.prepare sets it: a dataset that exists is continued; LeRobot refuses to overwrite one
     if "display" in values:
         values["display"] = False  # no Rerun window: Foxglove is the viewer
+    if stage == "rollout":
+        check_policy(values["policy"])  # the policy server runs act and smolvla only
     return values
 
 
@@ -128,6 +134,7 @@ class Pipeline:
         self.stage, self.pid, self.terminal, self.started, self.last_line = None, None, None, time.time(), ""
         self.stopping = False
         self.buses, self.camera = {}, None
+        self.arms_lock = threading.RLock()  # the idle view's buses, against release() on a service thread
         self.pending, self.requested = False, ""  # a start was accepted and its stage is not running yet
         self.start_lock = threading.Lock()
         self.terminal_lock = threading.Lock()  # a write or a signal to the stage, against the stage's terminal closing
@@ -136,6 +143,9 @@ class Pipeline:
         self.network_refusal = ""
         self.version = versions(Path(__file__).parents[1])
         self.pushed: dict[str, bool] = {}  # dataset name: is it fully on Hugging Face; the status reads this, it never asks the network
+        self.holding = self.follower_torque_on()  # the follower's torque is on with no stage running it; a restart must not hide that
+        if self.holding:
+            self.say(HOLDING, LogLevel.Warning)
         self.refresh_pushed()
         threading.Thread(target=self.relay, daemon=True).start()
 
@@ -158,6 +168,8 @@ class Pipeline:
                 values = arguments(stage, fields)
                 with self.start_lock:  # two laptops pressing at once: one gets in, the other is refused
                     self.check_not_backing_up()
+                    if self.holding:
+                        raise RuntimeError("The follower is holding its position. Support it, then press Stop.")
                     if self.stage:
                         raise RuntimeError(f"{self.stage} is running. Press Stop first.")
                     if self.pending:
@@ -188,6 +200,11 @@ class Pipeline:
 
         def stop(request) -> bytes:
             self.check_not_backing_up()
+            if self.holding and not self.stage:
+                self.release()
+                if self.holding:
+                    raise RuntimeError(self.last_line)  # why release() failed
+                return reply("Released the follower")
             if not self.stage:
                 raise RuntimeError("Nothing is running.")
             if self.stage == "record" and not self.stopping:  # "q" lets LeRobot save the episode and finish the dataset
@@ -214,10 +231,11 @@ class Pipeline:
             os.write(self.terminal, data)
 
     def interrupt(self) -> None:
-        """Ctrl-C to the running stage; refused once the stage has ended (its process is reaped)."""
+        """Ctrl-C to the running stage; refused once the stage has ended (its process is reaped). A rollout interrupted here is released when it ends."""
         with self.terminal_lock:
             if self.pid is None:
                 raise RuntimeError("Nothing is running.")
+            self.stopping = True
             os.killpg(self.pid, signal.SIGINT)
 
     # --- a stage: one pixi task in its own terminal ---
@@ -250,7 +268,8 @@ class Pipeline:
 
     def calibration_warning(self, name: str) -> str | None:
         """A sentence when the dataset was recorded with another calibration than the follower has now. No stamp, no warning."""
-        old = dataset_calibration(Path(DATASETS, name))
+        root = Path(DATASETS, name)
+        old = dataset_calibration(root) if root.is_dir() else hub_calibration(name)  # after free-space only the Hub has the stamp
         try:
             new = calibration_identity(ARMS["follower"][1])["id"]
         except (OSError, ValueError, KeyError):
@@ -336,9 +355,16 @@ class Pipeline:
             os.close(self.terminal)
             self.terminal = self.pid = None
             self.backing_up = stage in CALIBRATES and not code
+            if stage == "rollout":
+                self.holding = True  # the rollout leaves the follower's torque on; until release() succeeds
+            stopped = self.stopping
         self.say(f"{stage} ended" + (f" with exit code {os.waitstatus_to_exitcode(code)}" if code else ""),
                  LogLevel.Error if code else LogLevel.Info)
         try:
+            if stage == "rollout" and (stopped or not code):
+                self.release()
+            elif stage == "rollout":  # the laptop or the network went away
+                self.say(HOLDING, LogLevel.Warning)
             if stage in CALIBRATES and not code:
                 self.back_up(CALIBRATES[stage])
             if stage == "record":  # a recording whose upload failed still carries its calibration
@@ -407,6 +433,33 @@ class Pipeline:
             for _, player in players.values():
                 player.kill()
 
+    def follower_torque_on(self) -> bool:
+        """Whether a follower motor has its torque on: one read, nothing written. A follower that cannot be read counts as off."""
+        bus = elbo_bus(ARMS["follower"][0], {})
+        try:
+            bus.connect(handshake=False)
+            return any(bus.sync_read("Torque_Enable", normalize=False, num_retry=2).values())
+        except Exception:
+            return False
+        finally:
+            bus.disconnect(disable_torque=False)
+
+    def release(self) -> None:
+        """Switch the follower's torque off, so it goes slack. On failure the follower keeps holding and Stop can be pressed again."""
+        with self.arms_lock:
+            self.close_arms()  # the idle view lets go of the port; it opens it again on its next frame
+            bus = elbo_bus(ARMS["follower"][0], {})
+            try:
+                bus.connect(handshake=False)
+                bus.disable_torque(num_retry=5)
+            except Exception as error:
+                self.say(f"The follower could not be released and is still holding: {error}. Support it and press Stop again.", LogLevel.Error)
+                return
+            finally:
+                bus.disconnect(disable_torque=False)
+        self.holding = False
+        self.say("The follower is released.")
+
     # --- the arms by hand, whenever no stage holds them ---
 
     def open_arms(self) -> None:
@@ -418,18 +471,20 @@ class Pipeline:
         self.camera = cv2.VideoCapture(os.environ["ELBO_WRIST_CAM"])
 
     def close_arms(self) -> None:
-        for bus, _ in self.buses.values():
-            bus.disconnect(disable_torque=False)
-        if self.camera:
-            self.camera.release()
-        self.buses, self.camera = {}, None
+        with self.arms_lock:
+            for bus, _ in self.buses.values():
+                bus.disconnect(disable_torque=False)
+            if self.camera:
+                self.camera.release()
+            self.buses, self.camera = {}, None
 
     def show_arms(self) -> None:
-        if not self.camera:
-            self.open_arms()
-        for arm, (bus, record) in self.buses.items():
-            self.twin.pose(arm, ticks_to_radians(bus.sync_read("Present_Position", normalize=False, num_retry=2), record))
-        ok, frame = self.camera.read()  # paces the loop at the camera's 30 fps
+        with self.arms_lock:
+            if not self.camera:
+                self.open_arms()
+            for arm, (bus, record) in self.buses.items():
+                self.twin.pose(arm, ticks_to_radians(bus.sync_read("Present_Position", normalize=False, num_retry=2), record))
+            ok, frame = self.camera.read()  # paces the loop at the camera's 30 fps
         if ok:
             self.twin.image("wrist", cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
         else:
@@ -445,7 +500,8 @@ class Pipeline:
         except (OSError, ValueError, KeyError):  # no record, or one that is damaged: the status still goes out
             identity = {"id": "", "date": None}
         return {
-            "stage": "backing up the new calibration" if self.backing_up else self.network or self.stage or "idle",
+            "stage": "backing up the new calibration" if self.backing_up else self.network or self.stage or ("holding" if self.holding else "idle"),
+            "holding": self.holding,
             "seconds": round(time.time() - self.started) if self.stage else 0,
             "last_line": self.last_line,
             "datasets": datasets,  # name: {episodes, pushed}

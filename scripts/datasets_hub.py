@@ -79,6 +79,17 @@ def is_pushed(name: str, root: Path = DATASETS) -> bool:
         return False
 
 
+def hub_calibration(name: str) -> str | None:
+    """The follower calibration id in the stamp of the dataset's Hub repository (for a dataset with no local copy). None on any error; never raises."""
+    try:
+        repo = repo_id(name)
+        with tempfile.TemporaryDirectory() as scratch:  # a fresh copy, not one from the cache
+            stamp = hf_hub_download(repo_id=repo, filename=STAMP, repo_type="dataset", local_dir=scratch, force_download=True)
+            return json.loads(Path(stamp).read_text())["follower"]
+    except Exception:
+        return None
+
+
 def free(name: str, root: Path = DATASETS) -> None:
     """Delete the local copy, but only once the Hub holds as many episodes."""
     check_name(name)

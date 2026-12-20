@@ -27,11 +27,16 @@ MOTORS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_ro
 
 
 class FakeBus:
-    """Stands in for `elbo_bus(...)`: calling it gives the bus, and every method called on the bus is recorded."""
+    """Stands in for `elbo_bus(...)`: calling it gives the bus, and every method called on the bus is recorded.
+
+    `torque` is what each motor's Torque_Enable reads (0: off); a method named in `failures` raises the given error.
+    """
 
     def __init__(self):
         self.calls: list[str] = []
         self.call_args: list[tuple[str, tuple, dict]] = []  # (method, positional arguments, keyword arguments)
+        self.torque = 0
+        self.failures: dict[str, Exception] = {}
 
     def __call__(self, port, calibration, *args, **kwargs):
         return self
@@ -40,8 +45,10 @@ class FakeBus:
         def method(*args, **kwargs):
             self.calls.append(name)
             self.call_args.append((name, args, kwargs))
+            if name in self.failures:
+                raise self.failures[name]
             if name == "sync_read":
-                return {motor: 2048 for motor in MOTORS}
+                return {motor: self.torque if args[0] == "Torque_Enable" else 2048 for motor in MOTORS}
 
         return method
 
@@ -122,9 +129,13 @@ def pipeline(ui, fake_bus, monkeypatch, tmp_path):
     monkeypatch.setenv("ELBO_WRIST_CAM", "/dev/null")
     monkeypatch.setenv("HF_USER", "someone")
     monkeypatch.setattr(ui, "is_pushed", lambda name: False)  # no test asks the Hub
+    monkeypatch.setattr(ui, "hub_calibration", lambda name: None)
     monkeypatch.delenv("ELBO_SET", raising=False)  # a calibrate stage in a test must not back up into the developer's repository
     handle = PipelineHandle(ui, ui.Pipeline(), monkeypatch)
     handle.server_options = server_options
+    handle.startup_calls = list(fake_bus.call_args)  # the look at the follower's torque; a test then sees only the calls it causes
+    fake_bus.calls.clear()
+    fake_bus.call_args.clear()
     handle.refresher.join()  # the first look at the datasets must not land in the middle of a test
     # the relay thread reads ui.RELAY_SOCKET when it first runs: wait for it, or it may bind the real socket after this test ends
     assert wait_until(lambda: (tmp_path / "relay.sock").exists(), 5), "the relay did not start"
