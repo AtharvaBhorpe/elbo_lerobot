@@ -1413,6 +1413,72 @@ def test_the_replay_command_is_one_the_installed_lerobot_accepts(monkeypatch):
     assert program == "lerobot-replay" and config.robot.disable_torque_on_disconnect is False
 
 
+def test_the_record_command_is_one_the_installed_lerobot_accepts_and_keeps_the_dataset_name():
+    """lerobot-record appends a date and time to a new dataset's repo_id unless told not to; the upload must land in $HF_USER/<name>."""
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
+    import draccus
+    import jinja2
+    import lerobot.scripts.lerobot_record  # noqa: F401  registers the camera, robot and teleoperator types as the command does
+    from lerobot.scripts.lerobot_record import RecordConfig
+
+    values = {"task": "Pick up the cube", "name": "cube", "episodes": "5", "resume": "false", "display": "false", "private": "false"}
+    line = jinja2.Template(_task("record")).render(values).replace("\\\n", " ")
+    line = line.replace("$ELBO_FOLLOWER_PORT", "/dev/null").replace("$ELBO_LEADER_PORT", "/dev/null").replace("$HF_USER", "someone").replace(
+        "$ELBO_CAMERAS", "{wrist: {type: opencv, index_or_path: /dev/null, width: 640, height: 480, fps: 30, fourcc: MJPG}}")
+    program, *args = shlex.split(line)
+    config = draccus.parse(RecordConfig, args=args)
+    assert program == "lerobot-record" and config.robot.type == "elbo_follower" and config.teleop.type == "elbo_leader"
+    assert config.dataset.rgb_encoder.vcodec == "h264" and config.dataset.push_to_hub is True
+    config.dataset.stamp_repo_id()  # what lerobot-record does before it creates a new dataset
+    assert config.dataset.repo_id == "someone/cube" and str(config.dataset.root) == "datasets/cube"
+
+
+def _gpu_task(name):
+    return tomllib.loads((ROOT / "pixi.toml").read_text())["feature"]["gpu"]["tasks"][name]["cmd"]
+
+
+@pytest.mark.parametrize("policy", ["act", "diffusion", "smolvla"])
+def test_training_keeps_its_trackio_runs_on_this_computer(policy, monkeypatch):
+    """LeRobot 0.7.1 tracks every run with Trackio and syncs it to a Hugging Face Space unless push_to_hub is false."""
+    line = jinja2_render(_gpu_task("train"), {"name": "cube", "policy": policy, "steps": "100"})
+    assert "--trackio.push_to_hub=false" in line and "--trackio.project=elbo_lerobot" in line
+    if policy == "smolvla":  # its --policy.path is read from the Hub: not parsed here
+        return
+    pytest.importorskip("trackio")  # the training extra: only where the train task is
+    import draccus
+    import lerobot.scripts.lerobot_train  # noqa: F401  registers the policy types as the command does
+    from lerobot.configs.train import TrainPipelineConfig
+
+    program, *args = shlex.split(line.replace("$HF_USER", "someone"))
+    monkeypatch.setattr(sys, "argv", [program, *args])  # LeRobot looks at the command line for --policy.path
+    config = draccus.parse(TrainPipelineConfig, args=args)
+    assert program == "lerobot-train" and config.policy.type == policy and config.dataset.repo_id == "someone/cube"
+    assert (config.trackio.enable, config.trackio.push_to_hub, config.trackio.project) == (True, False, "elbo_lerobot")
+
+
+def test_the_smolvla_rename_map_does_not_collide_with_a_recorded_key():
+    """LeRobot 0.7.1 refuses a rename_map that gives two keys one name; the train and rollout tasks rename the wrist camera."""
+    from lerobot.processor.rename_processor import rename_keys
+
+    recorded = ["action", "observation.state", "observation.images.wrist", "timestamp", "frame_index", "episode_index", "index", "task_index"]
+    for template in (_gpu_task("train"), _task("rollout")):
+        line = jinja2_render(template, {"name": "cube", "policy": "smolvla", "server": "laptop", "task": "", "duration": "60", "display": "false"})
+        rename_map = json.loads(re.search(r"--rename_map='([^']*)'", line).group(1))
+        renamed = rename_keys(dict.fromkeys(recorded), rename_map)
+        assert "observation.images.camera1" in renamed and "observation.images.wrist" not in renamed
+
+
+def test_a_resumed_training_also_stays_on_this_computer():
+    """A checkpoint saved by LeRobot 0.7.0 has no trackio.push_to_hub, which 0.7.1 would read as true."""
+    assert "--trackio.push_to_hub=false" in _gpu_task("train-resume")
+
+
+def jinja2_render(template: str, values: dict) -> str:
+    import jinja2
+
+    return jinja2.Template(template).render(values).replace("\\\n", " ")
+
+
 def test_a_successful_follower_calibration_says_to_align_the_leader(pipeline, backups):
     pipeline.run_fake("calibrate-follower", child=["true"]); pipeline.wait_idle()
     assert pipeline.wait_for_log("press Align leader")

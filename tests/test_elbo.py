@@ -70,6 +70,22 @@ def test_lerobot_finds_both_elbo_classes(tmp_path):
             device.calibrate()
 
 
+def test_the_commands_factories_build_the_elbo_classes(tmp_path):
+    """lerobot-record, -teleoperate, -replay and -rollout build their devices through these (0.7.1 passes arm_action_prefix)."""
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
+    from lerobot.robots import make_robot_from_config
+    from lerobot.teleoperators import make_teleoperator_from_config
+    from lerobot.utils.import_utils import register_third_party_plugins
+    from lerobot_robot_elbo import ElboFollower, ElboFollowerConfig, ElboLeader, ElboLeaderConfig
+
+    register_third_party_plugins()
+    robot = make_robot_from_config(ElboFollowerConfig(port="/dev/null", id="test", calibration_dir=tmp_path))
+    teleop = make_teleoperator_from_config(ElboLeaderConfig(port="/dev/null", id="test", calibration_dir=tmp_path),
+                                           arm_action_prefix=getattr(robot, "arm_action_prefix", ""))
+    assert type(robot) is ElboFollower and type(teleop) is ElboLeader
+    assert robot.record_sent_action is False  # a recording saves the leader's action, as before 0.7.1 (see the README)
+
+
 def test_twin_angles_match_the_calibrator_and_lerobot(tmp_path, monkeypatch):
     pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
     from lerobot.motors import MotorCalibration

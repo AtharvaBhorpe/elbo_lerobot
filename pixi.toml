@@ -164,6 +164,7 @@ description = "Teleoperate with the camera, also shown in the Rerun viewer"
 # `hf auth login`). `free-space` deletes the local copy once the upload is confirmed. Keys while recording:
 # right arrow / n = next, left arrow / r = re-record, Esc / q = stop.
 # resume=true appends `episodes` more episodes to an existing dataset; resume=false refuses to overwrite one.
+# no_stamp: without it LeRobot appends the date and time to a new dataset's name, and the upload would miss $HF_USER/<name>.
 [feature.arm.tasks.record]
 args = [
   { arg = "task", default = "Pick up the cube and place it in the bin" },
@@ -179,7 +180,7 @@ cmd = """lerobot-record \
   "--robot.cameras=$ELBO_CAMERAS" \
   --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=$ELBO_CALIBRATION_DIR \
   --display_data={{ display }} \
-  --dataset.repo_id=$HF_USER/{{ name }} --dataset.root=datasets/{{ name }} \
+  --dataset.repo_id=$HF_USER/{{ name }} --dataset.no_stamp=true --dataset.root=datasets/{{ name }} \
   --dataset.single_task='{{ task }}' --dataset.num_episodes={{ episodes }} --resume={{ resume }} \
   --dataset.episode_time_s=30 --dataset.reset_time_s=15 \
   --dataset.push_to_hub=true --dataset.private={{ private }} \
@@ -204,6 +205,8 @@ description = "Replay one recorded episode on the follower; the dataset is pulle
 # One task per policy type; checkpoints land in outputs/train/<policy>_<name>. Batch sizes are the ones
 # that fit the RTX 5060 (8 GB) in so_arm_lerobot: act 8 (~4h for 50k steps), diffusion 8 at 240x320, smolvla 16.
 # ACT ignores the task text, so each task gets its own dataset and its own policy.
+# Trackio keeps the training curves in a local database (`train-dashboard`). LeRobot 0.7.1 would otherwise sync each run to a
+# Hugging Face Space of the logged-in account; push_to_hub=false keeps it here (the README says how to sync a project later).
 # SmolVLA expects cameras named camera1..3, hence the rename map (wrist -> camera1). Extend it when a camera is added.
 [feature.gpu.tasks.train]
 args = [{ arg = "name" }, { arg = "policy", default = "act" }, { arg = "steps", default = "" }]
@@ -222,12 +225,12 @@ cmd = """lerobot-train \
 {% endif %}\
   --policy.device=cuda --policy.push_to_hub=false \
   --output_dir=outputs/train/{{ policy }}_{{ name }} --job_name={{ policy }}_{{ name }} \
-  --trackio.enable=true --trackio.project=elbo_lerobot"""
+  --trackio.enable=true --trackio.project=elbo_lerobot --trackio.push_to_hub=false"""
 description = "Train a policy on the Hugging Face dataset $HF_USER/<name> (args: name, policy=act|diffusion|smolvla, steps)"
 
 [feature.gpu.tasks.train-resume]
 args = [{ arg = "name" }, { arg = "policy", default = "act" }]
-cmd = "lerobot-train --config_path=outputs/train/{{ policy }}_{{ name }}/checkpoints/last/pretrained_model/train_config.json --resume=true"
+cmd = "lerobot-train --config_path=outputs/train/{{ policy }}_{{ name }}/checkpoints/last/pretrained_model/train_config.json --resume=true --trackio.push_to_hub=false"
 description = "Continue an interrupted training run from its last checkpoint (args: name, policy)"
 
 [feature.gpu.tasks.train-dashboard]
