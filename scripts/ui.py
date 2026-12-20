@@ -10,7 +10,8 @@ A button in the Foxglove layout calls a service here, which runs the same pixi t
 The stage's output goes to /pipeline/log, its state to /pipeline/status, training numbers to /train/metrics.
 After every stage that used the arms, and whenever the idle view opens the follower's bus, the follower's torque is read
 (nothing is written). While a motor is on the status is "holding": nothing starts until a person supports the arm and
-presses Release, the one action that makes the follower slack. Stop never does: it only ends the running stage.
+presses Release, the one action that makes a holding follower slack. Stop only ends the running stage; the server writes
+nothing to a motor. The stage's own end does: Teleoperate and Record switch the follower's torque off when they end.
 
 Usage: pixi run ui
 """
@@ -23,6 +24,7 @@ import queue
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -125,22 +127,36 @@ def require_calibration(arms: dict) -> None:
         refuse_to_start("No calibration on this computer. Run `pixi run restore-calibration`, or `pixi run calibrate-follower` for a new arm.")
 
 
+def every_address(address: str) -> bool:
+    """Whether a numeric address means "all addresses" (0.0.0.0, ::, or :: mapping 0.0.0.0)."""
+    ip = ipaddress.ip_address(address.split("%")[0])
+    return ip.is_unspecified or (ip.version == 6 and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_unspecified)
+
+
 def ui_host() -> str:
-    """The address the server listens on (ELBO_UI_HOST, default this computer only). One that means every address is refused."""
+    """The address the server listens on (ELBO_UI_HOST, default this computer only). One that means every address is refused.
+
+    The value is resolved first, as the server's bind would resolve it, so every spelling is caught ("0", "0x0", "::0", a name
+    that resolves to 0.0.0.0). A name that does not resolve yet (Tailscale still starting) exits with a code the unit restarts.
+    """
     host = os.environ.get("ELBO_UI_HOST") or "127.0.0.1"
     try:
-        unspecified = ipaddress.ip_address(host.strip("[]")).is_unspecified
-    except ValueError:  # a name
-        unspecified = False
-    if unspecified:
+        addresses = {info[4][0] for info in socket.getaddrinfo(host.strip("[]"), None, type=socket.SOCK_STREAM)}
+    except (OSError, UnicodeError) as error:
+        print(f"ELBO_UI_HOST={host} could not be resolved ({error}). Is Tailscale up?", file=sys.stderr)
+        raise SystemExit(1) from None
+    if any(every_address(address) for address in addresses):
         refuse_to_start(f"ELBO_UI_HOST={host} would listen on every address, and the server can move the arm. "
                         f"Set it to this computer's Tailscale address (`tailscale ip -4`).")
     return host
 
 
 def stage_file() -> Path:
-    """Names the running stage while there is one, so `pixi run update` can refuse: "<server pid> <stage>"."""
-    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"elbo-ui-{os.getuid()}.stage"
+    """Names the running stage while there is one, so `pixi run update` can refuse: "<server pid> <stage>".
+
+    In the workspace, which the service and an `update` from any shell both know, with or without XDG_RUNTIME_DIR.
+    """
+    return Path(__file__).parents[1] / ".elbo-ui.stage"
 
 
 def stop_on_sigterm(signum, frame) -> None:
@@ -294,7 +310,7 @@ class Pipeline:
                 self.check_not_backing_up()
                 if self.stage != "record":
                     raise RuntimeError("Only while recording.")
-                self.to_stage(RECORD_KEYS[name])
+                self.to_stage(RECORD_KEYS[name], "record")
                 return reply(name)
             return handler
 
@@ -316,11 +332,12 @@ class Pipeline:
                 raise RuntimeError(f"An answer is at most {ANSWER_LENGTH} characters.")
             if not text.isprintable():
                 raise RuntimeError("An answer is printable text only: no line breaks or control keys.")
-            self.to_stage(text.encode() + b"\n")
+            self.to_stage(text.encode() + b"\n", stage)
             return reply("Sent")
 
         def stop(request) -> bytes:
-            """End the running stage. It never writes to a motor: a held follower stays held until Release."""
+            """End the running stage. The server writes nothing to a motor; ending Teleoperate or Record lets the follower go slack
+            (their own end switches its torque off), and after Rollout or Replay a held follower stays held until Release."""
             self.check_not_backing_up()
             stage = self.stage
             if self.holding and not stage:
@@ -335,7 +352,7 @@ class Pipeline:
                 step = steps[min(self.stop_steps, len(steps) - 1)]
                 if step == "finish":  # "q" lets LeRobot save the episode and finish the dataset
                     self.stopping = True
-                    self.to_stage(b"q")
+                    self.to_stage(b"q", stage)
                 else:
                     try:
                         self.interrupt(*{"interrupt": (signal.SIGINT,), "terminate": (signal.SIGCONT, signal.SIGTERM),
@@ -368,10 +385,11 @@ class Pipeline:
         if self.network:
             raise RuntimeError(self.network_refusal)
 
-    def to_stage(self, data: bytes) -> None:
+    def to_stage(self, data: bytes, stage: str) -> None:
         """Write to the running stage's terminal; refused once the stage has ended (its terminal is closed and its number may be reused).
 
         The terminal is non-blocking: a stage that does not read its input gets a refusal, never a write that holds the lock Stop needs.
+        `stage` names it in that refusal: the caller read it once, and self.stage may be cleared by then.
         """
         with self.terminal_lock:
             if self.terminal is None:
@@ -381,7 +399,7 @@ class Pipeline:
             except BlockingIOError:
                 written = 0
             if written < len(data):
-                raise RuntimeError(f"{self.stage} is not reading its input" + (": only part of it was sent." if written else "; nothing was sent."))
+                raise RuntimeError(f"{stage} is not reading its input" + (": only part of it was sent." if written else "; nothing was sent."))
 
     def interrupt(self, *signals: int) -> None:
         """Signal the running stage's process group (Ctrl-C by default); refused once the stage has ended (its process is reaped).
@@ -844,27 +862,48 @@ class Pipeline:
     def shut_down(self) -> None:
         """End the running stage the gentle way (a recording finishes and uploads), wait for it, bounded, then stop the server.
 
-        Nothing is written to a motor here: a rollout or replay leaves the follower holding, and the next start finds it powered.
+        A stage already told to stop (Stop's "q" or Ctrl-C) is not told again. The wait also covers a stage whose process has ended
+        while its end steps run (torque read, calibration backup, stamp upload). Nothing is written to a motor here: a rollout or
+        replay leaves the follower holding, and the next start finds it powered.
         """
         try:
             stage = self.stage
             if stage:
                 self.say(f"The server is stopping: ending {stage} (waiting up to {SHUTDOWN_WAIT} s).", LogLevel.Warning)
-                if stage == "record" and not self.stopping:
-                    self.stopping = True
-                    self.to_stage(b"q")
-                else:
-                    self.interrupt()
-                deadline = time.monotonic() + SHUTDOWN_WAIT
-                while self.stage and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                if self.stage:
-                    self.say(f"{stage} did not end within {SHUTDOWN_WAIT} s.", LogLevel.Error)
-        except (RuntimeError, ProcessLookupError):  # no stage, or one that has just ended
-            pass
+                try:
+                    if not self.stopping:
+                        if stage == "record":
+                            self.stopping = True
+                            self.to_stage(b"q", stage)
+                        else:
+                            self.interrupt()
+                except (RuntimeError, ProcessLookupError):  # its process has ended; its end steps may still run
+                    pass
+                self.wait_for_stage(stage)
         finally:
             self.close_arms()
             self.twin.stop()
+
+    def wait_for_stage(self, stage: str) -> None:
+        """Wait, bounded, until the stage and its end steps are done. Another Ctrl-C or SIGTERM meanwhile is logged and ignored."""
+        asked_again = []
+        ignored = (signal.SIGINT, signal.SIGTERM)
+        main = threading.current_thread() is threading.main_thread()  # only the main thread may change signal handlers
+        previous = {number: signal.signal(number, lambda number, frame: asked_again.append(number)) for number in ignored} if main else {}
+        try:
+            deadline = time.monotonic() + SHUTDOWN_WAIT
+            told = 0
+            while self.stage and time.monotonic() < deadline:
+                if len(asked_again) > told:
+                    told = len(asked_again)
+                    self.say(f"Asked again to stop: still waiting for {stage} to end (at most {deadline - time.monotonic():.0f} s more).",
+                             LogLevel.Warning)
+                time.sleep(0.05)
+            if self.stage:
+                self.say(f"{stage} did not end within {SHUTDOWN_WAIT} s.", LogLevel.Error)
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
 
 
 if __name__ == "__main__":

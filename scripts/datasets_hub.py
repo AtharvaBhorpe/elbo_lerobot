@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 from huggingface_hub import hf_hub_download, repo_exists, snapshot_download, upload_file
-from huggingface_hub.errors import RepositoryNotFoundError
+from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 STAMP = "meta/elbo_calibration.json"
@@ -79,13 +79,31 @@ def is_pushed(name: str, root: Path = DATASETS) -> bool:
         return False
 
 
-def hub_calibration(name: str) -> str | None:
-    """The follower calibration id in the stamp of the dataset's Hub repository (for a dataset with no local copy). None on any error; never raises."""
-    try:
-        repo = repo_id(name)
-        with tempfile.TemporaryDirectory() as scratch:  # a fresh copy, not one from the cache
+class UnreadableStamp(Exception):
+    """The dataset's Hub repository has a calibration stamp that cannot be read."""
+
+
+def hub_stamp(name: str) -> str | None:
+    """The follower calibration id in the stamp of the dataset's Hub repository; None when the repository has no stamp.
+
+    Raises when the Hub cannot be asked (network, account), and UnreadableStamp for a stamp that is there but cannot be read.
+    """
+    repo = repo_id(name)
+    with tempfile.TemporaryDirectory() as scratch:  # a fresh copy, not one from the cache
+        try:
             stamp = hf_hub_download(repo_id=repo, filename=STAMP, repo_type="dataset", local_dir=scratch, force_download=True)
+        except EntryNotFoundError:
+            return None
+        try:
             return json.loads(Path(stamp).read_text())["follower"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise UnreadableStamp(f"the calibration stamp of {name} on Hugging Face cannot be read ({error})") from error
+
+
+def hub_calibration(name: str) -> str | None:
+    """hub_stamp for a warning (a dataset with no local copy): None on any error; never raises."""
+    try:
+        return hub_stamp(name)
     except Exception:
         return None
 
@@ -104,23 +122,34 @@ def free(name: str, root: Path = DATASETS) -> None:
     """Delete the local copy, but only once the Hub holds as many episodes and the same calibration stamp.
 
     A recording that LeRobot uploaded but that ended with an error (e.g. a second Stop) has its stamp only here. A stamp the
-    Hub lacks is uploaded first and then checked; a different stamp on the Hub is never overwritten.
+    Hub lacks is uploaded first and then checked; a different stamp on the Hub is never overwritten. A lookup that fails is not
+    taken for "no stamp there": free refuses.
     """
     check_name(name)
     if not is_pushed(name, root):
         raise RuntimeError(f"{name} is not fully on Hugging Face; nothing was deleted")
     if (local := local_calibration(root / name)) is not None:
-        remote, failure = hub_calibration(name), ""
+        remote, failure = read_hub_stamp(name), ""
         if remote is None:
             try:
                 upload_stamp(name, root)
             except Exception as error:
                 failure = f" (the upload failed: {error})"
-            remote = hub_calibration(name)
+            remote = read_hub_stamp(name)
         if remote != local:
             found = f"the Hub has calibration {remote}, this copy {local}" if remote else f"this copy has calibration {local}, the Hub none"
             raise RuntimeError(f"The calibration stamp of {name} is not on Hugging Face yet; nothing was deleted: {found}{failure}.")
     shutil.rmtree(root / name)
+
+
+def read_hub_stamp(name: str) -> str | None:
+    """hub_stamp for free(): a lookup that fails or a stamp that cannot be read ends free() with nothing deleted."""
+    try:
+        return hub_stamp(name)
+    except UnreadableStamp as error:
+        raise RuntimeError(f"{str(error).capitalize()}; nothing was deleted.") from error
+    except Exception as error:
+        raise RuntimeError(f"Hugging Face could not be reached to read the calibration stamp of {name}; nothing was deleted ({error}).") from error
 
 
 def upload_stamp(name: str, root: Path = DATASETS) -> None:

@@ -6,6 +6,7 @@ __pycache__/
 datasets/
 outputs/
 local.env
+.elbo-ui.stage
 
 # This machine's leader calibration (written by `pixi run calibrate-leader`)
 calibration/

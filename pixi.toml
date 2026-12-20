@@ -122,14 +122,16 @@ cmd = """mkdir -p $HOME/.config/systemd/user \
   && systemctl --user enable --now elbo-ui"""
 description = "Install the Foxglove server as a user service that starts with the computer (run once on the robot computer)"
 
-# Refuse while the server runs a stage (it names it in a file while it does). Otherwise stop the server, pull, install both
+# Refuse while the server runs a stage (it names it in .elbo-ui.stage in this folder while it does; a file left by a server that
+# crashed and whose process number is in use again is deleted by hand, as the refusal says). Otherwise stop the server, pull, install both
 # environments, install the unit file if it changed, start the server. A failure on the way still starts the server
 # again (with the code that is there), and the task then ends with an error so the failure is seen. That includes a start that fails.
 [feature.arm.tasks.update]
 cmd = """bash -c 'cd "$PIXI_PROJECT_ROOT"
-stage_file="${XDG_RUNTIME_DIR:-/tmp}/elbo-ui-$(id -u).stage"
+stage_file="$PIXI_PROJECT_ROOT/.elbo-ui.stage"
 if [ -f "$stage_file" ] && read -r pid stage < "$stage_file" && kill -0 "$pid" 2>/dev/null; then
   echo "$stage is running on the Foxglove server. Stop it there first, then run update again." >&2
+  echo "If nothing is running (the server crashed and process $pid is another program), delete $stage_file and run update again." >&2
   exit 1
 fi
 status=0

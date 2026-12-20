@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -132,18 +133,45 @@ def test_the_stages_run_the_pixi_that_runs_the_server(ui, monkeypatch):
     assert ui.command("teleoperate", {})[0] == "pixi"
 
 
-@pytest.mark.parametrize("host", ["0.0.0.0", "::", "[::]", "0:0:0:0:0:0:0:0"])
-def test_a_host_that_means_every_address_is_refused(ui, monkeypatch, capsys, host):
+@pytest.fixture
+def names(ui, monkeypatch):
+    """Host names resolve here, not through the network: name: its addresses."""
+    table = {"robot.tail1234.ts.net": ["100.64.0.7"], "everywhere.example": ["0.0.0.0"], "both.example": ["100.64.0.7", "::"]}
+    resolve = ui.socket.getaddrinfo
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host in table:
+            return [(ui.socket.AF_INET6 if ":" in address else ui.socket.AF_INET, ui.socket.SOCK_STREAM, 6, "", (address, 0))
+                    for address in table[host]]
+        if host.endswith(".example") or host.endswith(".ts.net"):
+            raise ui.socket.gaierror(ui.socket.EAI_NONAME, "Name or service not known")
+        return resolve(host, *args, **kwargs)  # numeric addresses only: no lookup leaves this computer
+
+    monkeypatch.setattr(ui.socket, "getaddrinfo", getaddrinfo)
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "[::]", "0:0:0:0:0:0:0:0", "0", "0.0", "0x0", "000.000.000.000", "::0", "[0::0]",
+                                  "::ffff:0.0.0.0", "everywhere.example", "both.example"])
+def test_a_host_that_means_every_address_is_refused(ui, names, monkeypatch, capsys, host):
     monkeypatch.setenv("ELBO_UI_HOST", host)
     with pytest.raises(SystemExit) as stop:
         ui.ui_host()
     assert stop.value.code == ui.CONFIG_EXIT and "every address" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("host, expected", [("100.64.0.7", "100.64.0.7"), ("", "127.0.0.1"), ("robot.tail1234.ts.net", "robot.tail1234.ts.net")])
-def test_a_specific_host_is_kept(ui, monkeypatch, host, expected):
+@pytest.mark.parametrize("host, expected", [("100.64.0.7", "100.64.0.7"), ("", "127.0.0.1"), ("robot.tail1234.ts.net", "robot.tail1234.ts.net"),
+                                            ("127.0.0.1", "127.0.0.1"), ("::1", "::1")])
+def test_a_specific_host_is_kept(ui, names, monkeypatch, host, expected):
     monkeypatch.setenv("ELBO_UI_HOST", host)
     assert ui.ui_host() == expected
+
+
+def test_a_host_name_that_does_not_resolve_yet_is_retried_by_the_service(ui, names, monkeypatch, capsys):
+    """At boot Tailscale's names may not resolve yet: exit with a code the unit restarts, not the configuration code."""
+    monkeypatch.setenv("ELBO_UI_HOST", "later.ts.net")
+    with pytest.raises(SystemExit) as stop:
+        ui.ui_host()
+    assert stop.value.code not in (0, ui.CONFIG_EXIT) and "later.ts.net" in capsys.readouterr().err
 
 
 def test_no_calibration_exits_with_the_code_the_service_does_not_restart(ui, tmp_path, capsys):
@@ -279,6 +307,61 @@ def test_the_wait_for_the_stage_is_bounded(pipeline, ui, monkeypatch):
     assert time.monotonic() - started < 3 and pipeline.stage == "train"
 
 
+def test_a_server_that_stops_waits_for_the_end_steps_of_a_stage_whose_process_has_ended(pipeline, monkeypatch):
+    """The stage's process is gone (nothing to signal) while its end steps run: the server still waits for them."""
+    ended = []
+
+    def slow_end(*args):
+        time.sleep(1.5)  # e.g. the torque read, a calibration backup or a stamp upload
+        ended.append(True)
+
+    monkeypatch.setattr(pipeline.pipeline, "check_hold", slow_end)
+    pipeline.run_fake("teleoperate", child=["true"])
+    assert wait_until(lambda: pipeline.pid is None, 5) and pipeline.stage == "teleoperate"
+    stop_at_once(pipeline, monkeypatch)
+    pipeline.loop()
+    assert ended == [True] and pipeline.stage is None
+
+
+def test_a_server_that_stops_does_not_interrupt_a_recording_that_is_already_finishing(pipeline, monkeypatch, datasets):
+    """After Stop's "q" LeRobot saves and uploads: a Ctrl-C then would cut that short."""
+    pipeline.run_fake("record", values={"name": "cube"}, child=["sh", "-c",
+                      "trap 'printf \"got %s\\n\" INT; exit 1' INT; stty raw -echo; printf 'ready\\n'; c=$(dd bs=1 count=1 2>/dev/null); "
+                      "printf 'key %s\\n' $c; sleep 1; printf 'saved %s\\n' all"])
+    assert pipeline.wait_for_log("ready")
+    pipeline.call("stop", {})
+    assert pipeline.wait_for_log("key q")
+    stop_at_once(pipeline, monkeypatch)
+    pipeline.loop()
+    assert pipeline.stage is None and pipeline.wait_for_log("saved all")
+    assert not any("got INT" in line for line in pipeline.lines)
+
+
+def test_another_ctrl_c_while_the_server_waits_for_the_stage_is_ignored(pipeline, monkeypatch):
+    """A second Ctrl-C or SIGTERM during the bounded wait neither ends the server with a traceback nor cuts the wait short."""
+    pipeline.run_fake("train", child=["sh", "-c", "trap 'sleep 1.5; printf \"ended %s\\n\" gently; exit 0' INT; printf 'trap %s\\n' set; "
+                                                  "while :; do sleep 0.05; done"])
+    assert pipeline.wait_for_log("trap set")
+    stop_at_once(pipeline, monkeypatch)
+
+    def press_again():
+        if pipeline.wait_for_log("The server is stopping"):
+            time.sleep(0.3)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    presser = threading.Thread(target=press_again)
+    presser.start()
+    try:
+        pipeline.loop()
+    except KeyboardInterrupt:
+        pytest.fail("a second Ctrl-C ended the server in the middle of its wait")
+    finally:
+        presser.join()
+    assert pipeline.stage is None and pipeline.wait_for_log("ended gently")
+    assert pipeline.wait_for_log("still waiting for train")
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # what the wait changed is put back
+
+
 def test_a_running_stage_is_named_in_a_file_update_can_read(pipeline, ui, tmp_path):
     pipeline.run_fake("train", child=["sleep", "5"])
     assert (tmp_path / "elbo-ui.stage").read_text() == f"{os.getpid()} train\n"
@@ -287,10 +370,14 @@ def test_a_running_stage_is_named_in_a_file_update_can_read(pipeline, ui, tmp_pa
     assert not (tmp_path / "elbo-ui.stage").exists()
 
 
-def test_the_server_and_update_agree_on_the_stage_file(ui, monkeypatch):
-    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
-    assert str(ui.stage_file()) == f"/run/user/1000/elbo-ui-{os.getuid()}.stage"
-    assert '"${XDG_RUNTIME_DIR:-/tmp}/elbo-ui-$(id -u).stage"' in _task("update")
+@pytest.mark.parametrize("runtime_dir", ["/run/user/1000", None])
+def test_the_server_names_its_stage_in_the_workspace_whatever_the_session(ui, monkeypatch, runtime_dir):
+    """`update` may run where XDG_RUNTIME_DIR is unset while the service has it, or the other way round."""
+    if runtime_dir:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", runtime_dir)
+    else:
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    assert ui.stage_file() == ROOT / ".elbo-ui.stage"
 
 
 def _task(name):
@@ -708,6 +795,23 @@ def test_an_answer_to_a_stage_that_is_not_reading_is_refused_and_never_blocks(pi
     assert time.monotonic() - started < 5
     assert pipeline.call("stop", {}) == {"message": "Interrupted calibrate-follower"}  # Stop is not held up by a stuck write
     pipeline.wait_idle()
+
+
+def test_a_partly_sent_answer_names_the_stage_even_if_it_has_just_ended(pipeline, ui, monkeypatch):
+    pipeline.run_fake("calibrate-follower", child=["sleep", "10"])
+
+    def write_then_end(fd, data):
+        pipeline.pipeline.stage = None  # the stage ends while its answer is being written
+        return 1
+
+    monkeypatch.setattr(ui.os, "write", write_then_end)
+    try:
+        with pytest.raises(RuntimeError) as refusal:
+            pipeline.call("answer", {"text": "yes"})
+    finally:
+        monkeypatch.undo()
+        pipeline.pipeline.stage = "calibrate-follower"  # so the fixture ends it
+    assert str(refusal.value) == "calibrate-follower is not reading its input: only part of it was sent."
 
 
 # --- Stop: Ctrl-C, then SIGTERM, then SIGKILL ---
@@ -1288,10 +1392,11 @@ def test_the_rollout_button_asks_for_a_server_and_says_where_it_comes_from():
     assert "serve-policy" in panel["buttonTooltip"]
 
 
-def _update_run(tmp_path, start_status, installed_unit=None, stage_pid=None):
+def _update_run(tmp_path, start_status, installed_unit=None, stage_pid=None, runtime_dir=True):
     """The `update` task's bash body, with systemctl, git and pixi replaced by stubs that log their calls.
 
-    `installed_unit`: the text of the unit already installed (None: none). `stage_pid`: a server process named in the stage file.
+    `installed_unit`: the text of the unit already installed (None: none). `stage_pid`: a server process named in the stage file,
+    which the server keeps in the workspace (tmp_path here). `runtime_dir`: whether XDG_RUNTIME_DIR is set.
     """
     stubs = tmp_path / "bin"
     stubs.mkdir()
@@ -1303,7 +1408,7 @@ def _update_run(tmp_path, start_status, installed_unit=None, stage_pid=None):
     runtime = tmp_path / "run"
     runtime.mkdir()
     if stage_pid is not None:
-        (runtime / f"elbo-ui-{os.getuid()}.stage").write_text(f"{stage_pid} record\n")
+        (tmp_path / ".elbo-ui.stage").write_text(f"{stage_pid} record\n")
     log = tmp_path / "calls"
     for program in ("systemctl", "git", "pixi"):
         code = start_status if program == "systemctl" else "0"
@@ -1314,7 +1419,9 @@ def _update_run(tmp_path, start_status, installed_unit=None, stage_pid=None):
             body += "exit 0\n"
         (stubs / program).write_text("#!/bin/sh\n" + body)
         (stubs / program).chmod(0o755)
-    env = {"PATH": f"{stubs}:/usr/bin:/bin", "PIXI_PROJECT_ROOT": str(tmp_path), "HOME": str(tmp_path), "XDG_RUNTIME_DIR": str(runtime)}
+    env = {"PATH": f"{stubs}:/usr/bin:/bin", "PIXI_PROJECT_ROOT": str(tmp_path), "HOME": str(tmp_path)}
+    if runtime_dir:
+        env["XDG_RUNTIME_DIR"] = str(runtime)
     import subprocess
     result = subprocess.run(["bash", "-c", _task("update")], env=env, capture_output=True, text=True)
     _update_run.stderr = result.stderr
@@ -1344,9 +1451,11 @@ def test_update_leaves_an_unchanged_unit_alone(tmp_path):
     assert status == 0 and "daemon-reload" not in calls
 
 
-def test_update_refuses_while_a_stage_runs(tmp_path):
-    status, calls = _update_run(tmp_path, start_status=0, stage_pid=os.getpid())  # a live process: this test
+@pytest.mark.parametrize("runtime_dir", [True, False])
+def test_update_refuses_while_a_stage_runs(tmp_path, runtime_dir):
+    status, calls = _update_run(tmp_path, start_status=0, stage_pid=os.getpid(), runtime_dir=runtime_dir)  # a live process: this test
     assert status != 0 and calls == "" and "record is running" in _update_run.stderr
+    assert f"delete {tmp_path / '.elbo-ui.stage'}" in _update_run.stderr  # the way out when the file is stale
 
 
 def test_update_goes_on_when_the_stage_file_names_a_server_that_is_gone(tmp_path):
@@ -1362,7 +1471,22 @@ def test_private_is_passed_on_as_true_or_false(ui):
 def test_the_stop_button_says_what_stop_does_now():
     panels = json.loads((ROOT / "foxglove/elbo_twin.json").read_text())["configById"]
     tip = panels["CallService!stop"]["buttonTooltip"]
-    assert "holding" in tip and "Release" in tip and "switch off" not in tip
+    assert "Ending Teleoperate or Record lets the follower go slack: support it first" in tip
+    assert "After Rollout or Replay it holds until Release" in tip and "switch off" not in tip
+
+
+@pytest.mark.parametrize("path", ["scripts/ui.py", "README.md", "pixi.toml", "foxglove/elbo_twin.json"])
+def test_no_sentence_says_stop_never_lets_the_follower_go(path):
+    """Ending Teleoperate or Record switches the follower's torque off: Stop then lets it go slack."""
+    text = (ROOT / path).read_text()
+    for phrase in ("never lets the follower go", "Stop never does", "Stop ends the running stage and never writes to a motor",
+                   "Release is the only button that lets the follower go slack"):
+        assert phrase not in text, phrase
+
+
+def test_the_readme_says_stop_lets_the_follower_go_slack_after_teleoperate_and_record():
+    text = (ROOT / "README.md").read_text()
+    assert "Ending Teleoperate or Record with Stop lets the follower go slack" in text
 
 
 def layout_panels():
