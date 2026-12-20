@@ -7,6 +7,7 @@ The repository is ELBO_CALIBRATION_REPO (default ~/Projects/elbo_calibration).
 """
 
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -19,8 +20,21 @@ from robot_state import calibration_identity  # noqa: E402
 FOLLOWER_RECORD = Path("calibration/elbo_tool/elbo.json")
 
 
+SET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def check_set_name(set_name: str) -> None:
+    """The name becomes a folder and a git pathspec: `..` or `a/b` would reach outside sets/<name>."""
+    if not SET_NAME.fullmatch(set_name):
+        sys.exit(f"Invalid set name {set_name!r}: use letters, digits, '-' and '_' only, starting with a letter or digit.")
+
+
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True, text=True)
+    """Run git in the repository; a failure raises with git's own reason."""
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if check and done.returncode:
+        raise RuntimeError(f"git {' '.join(args)} failed in {repo}: {done.stderr.strip()}")
+    return done
 
 
 def has_remote(repo: Path) -> bool:
@@ -36,6 +50,7 @@ def author_options(repo: Path, set_name: str) -> list[str]:
 
 def backup(repo: Path, set_name: str, workspace: Path) -> None:
     """Copy calibration/ and local.env into the repository, commit them with the follower's identity, and push."""
+    check_set_name(set_name)
     target = repo / "sets" / set_name / "elbo_lerobot"
     shutil.rmtree(target / "calibration", ignore_errors=True)  # a file removed here is removed in the backup too
     target.mkdir(parents=True, exist_ok=True)
@@ -49,13 +64,30 @@ def backup(repo: Path, set_name: str, workspace: Path) -> None:
         message = f"Back up calibration of {set_name} (follower calibration {identity})"
         git(repo, *author_options(repo, set_name), "commit", "-m", message, "--", f"sets/{set_name}")
     if has_remote(repo):
-        pushed = git(repo, "push", "origin", "HEAD", check=False)
-        if pushed.returncode:
-            raise RuntimeError(f"The backup is committed locally but not pushed to {repo}: {pushed.stderr.strip()}")
+        integrate_and_push(repo, set_name)
+
+
+def integrate_and_push(repo: Path, set_name: str) -> None:
+    """Rebase onto what other computers pushed (their folders differ from ours), then push."""
+    def unpushed(reason: str) -> RuntimeError:
+        return RuntimeError(f"The backup is committed locally but not pushed to {repo}: {reason}")
+
+    heads = git(repo, "ls-remote", "--heads", "origin", check=False)
+    if heads.returncode:
+        raise unpushed(heads.stderr.strip())
+    if heads.stdout.strip():  # an empty remote has nothing to rebase onto
+        pulled = git(repo, *author_options(repo, set_name), "pull", "--rebase", "--autostash", "origin", check=False)
+        if pulled.returncode:
+            git(repo, "rebase", "--abort", check=False)  # leave the repository clean
+            raise unpushed(pulled.stderr.strip() or pulled.stdout.strip())
+    pushed = git(repo, "push", "origin", "HEAD", check=False)
+    if pushed.returncode:
+        raise unpushed(pushed.stderr.strip())
 
 
 def restore(repo: Path, set_name: str, workspace: Path) -> None:
     """Copy a set's calibration into the workspace. An existing local.env is kept."""
+    check_set_name(set_name)
     if has_remote(repo):
         git(repo, "pull", "--ff-only")
     source = repo / "sets" / set_name / "elbo_lerobot"

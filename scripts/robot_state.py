@@ -30,13 +30,19 @@ def elbo_version() -> str:
         dist = metadata.distribution("elbo-description")
     except metadata.PackageNotFoundError:
         return "not installed"
-    if direct_url := dist.read_text("direct_url.json"):
-        if commit := json.loads(direct_url).get("vcs_info", {}).get("commit_id"):
-            return commit[:7]
+    try:
+        if direct_url := dist.read_text("direct_url.json"):
+            if commit := json.loads(direct_url).get("vcs_info", {}).get("commit_id"):
+                return commit[:7]
+    except (OSError, ValueError, AttributeError):  # unreadable or malformed: fall back to the version string
+        pass
     return dist.version
 
 
 def versions(workspace: Path) -> dict[str, str]:
     """What this computer runs: the workspace's git description and the elbo commit."""
-    described = subprocess.run(["git", "-C", str(workspace), "describe", "--always", "--dirty"], capture_output=True, text=True)
-    return {"elbo_lerobot": described.stdout.strip() or "unknown", "elbo": elbo_version()}
+    try:
+        described = subprocess.run(["git", "-C", str(workspace), "describe", "--always", "--dirty"], capture_output=True, text=True).stdout.strip()
+    except OSError:  # no git binary
+        described = ""
+    return {"elbo_lerobot": described or "unknown", "elbo": elbo_version()}

@@ -1,4 +1,5 @@
 import json
+from importlib import metadata
 import subprocess
 import sys
 from pathlib import Path
@@ -58,6 +59,45 @@ def test_versions_names_both_repositories(tmp_path):
     assert set(found) == {"elbo_lerobot", "elbo"}
     assert found["elbo_lerobot"] == git("describe", "--always", "--dirty", cwd=tmp_path).strip()
     assert found["elbo"]  # a commit prefix, a version string, or "not installed" in the desk environment
+
+
+class FakeDistribution:
+    version = "1.2.3"
+
+    def __init__(self, direct_url):
+        self.direct_url = direct_url
+
+    def read_text(self, name):
+        assert name == "direct_url.json"
+        return self.direct_url
+
+
+def fake_install(monkeypatch, direct_url):
+    monkeypatch.setattr(metadata, "distribution", lambda name: FakeDistribution(direct_url))
+
+
+def test_elbo_version_is_the_first_seven_characters_of_the_commit(monkeypatch, tmp_path):
+    fake_install(monkeypatch, json.dumps({"vcs_info": {"commit_id": "af5bc5ff6aa45a8bd83d21e1e46e26319aa4b845"}}))
+    assert versions(tmp_path)["elbo"] == "af5bc5f"
+
+
+def test_elbo_version_falls_back_to_the_version_string(monkeypatch, tmp_path):
+    fake_install(monkeypatch, None)
+    assert versions(tmp_path)["elbo"] == "1.2.3"
+
+
+def test_elbo_version_when_not_installed(monkeypatch, tmp_path):
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "distribution", missing)
+    assert versions(tmp_path)["elbo"] == "not installed"
+
+
+def test_versions_survive_a_malformed_direct_url_and_a_missing_git(monkeypatch, tmp_path):
+    fake_install(monkeypatch, "{not json")
+    monkeypatch.setenv("PATH", "")
+    assert versions(tmp_path) == {"elbo_lerobot": "unknown", "elbo": "1.2.3"}
 
 
 def make_workspace(root: Path, follower: str, local_env: str | None = "SERIAL=1\n") -> Path:
@@ -157,3 +197,37 @@ def test_missing_calibration_names_the_restore_task(ui, tmp_path):
     with pytest.raises(SystemExit) as stop:
         ui.require_calibration({"follower": ("p", tmp_path / "none.json")})
     assert "restore-calibration" in str(stop.value)
+
+
+@pytest.mark.parametrize("name", ["..", "a/b", "", ".hidden", "-x"])
+@pytest.mark.parametrize("function", [backup, restore])
+def test_a_bad_set_name_touches_nothing(tmp_path, remote, function, name):
+    bare, repo = remote
+    backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {}}'))
+    ws = make_workspace(tmp_path / "b", '{"motors": {}}')
+    before = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if ".git" not in p.parts)
+    head = git("rev-parse", "HEAD", cwd=repo)
+    with pytest.raises(SystemExit, match="Invalid set name"):
+        function(repo, name, ws)
+    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if ".git" not in p.parts) == before
+    assert git("rev-parse", "HEAD", cwd=repo) == head
+
+
+def test_backup_rebases_onto_what_another_computer_pushed(tmp_path, remote):
+    bare, repo_a = remote
+    repo_b = tmp_path / "clone_b"
+    git("clone", "-q", str(bare), str(repo_b), cwd=tmp_path)  # made before A pushes
+    backup(repo_a, "set1", make_workspace(tmp_path / "a", '{"motors": {}}'))
+    backup(repo_b, "set2", make_workspace(tmp_path / "b", '{"motors": {}}'))
+    assert git("ls-tree", "--name-only", "main:sets", cwd=bare).split() == ["set1", "set2"]
+    assert git("status", "--short", cwd=repo_b) == ""
+
+
+def test_a_rebase_that_cannot_complete_is_aborted_and_reported(tmp_path, remote):
+    bare, repo_a = remote
+    repo_b = tmp_path / "clone_b"
+    git("clone", "-q", str(bare), str(repo_b), cwd=tmp_path)
+    backup(repo_a, "set1", make_workspace(tmp_path / "a", '{"motors": {"x": 1}}'))
+    with pytest.raises(RuntimeError, match="committed locally but not pushed"):
+        backup(repo_b, "set1", make_workspace(tmp_path / "b", '{"motors": {"x": 2}}'))  # the same set from two computers: conflict
+    assert git("status", "--short", cwd=repo_b) == "" and not (repo_b / ".git/rebase-merge").exists()
