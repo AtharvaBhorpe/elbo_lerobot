@@ -1,0 +1,159 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+from backup_calibration import backup, restore  # noqa: E402
+from robot_state import calibration_identity, versions  # noqa: E402
+
+
+
+@pytest.fixture(autouse=True)
+def isolated_git(monkeypatch, tmp_path):
+    """No test depends on this machine's git identity or global git configuration."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+
+def git(*args, cwd):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def test_identity_changes_only_with_the_motor_values(tmp_path):
+    record = tmp_path / "elbo.json"
+    record.write_text(json.dumps({"motors": {"joint_1": {"center_tick": 2048}}, "note": "a"}))
+    first = calibration_identity(record)
+    record.write_text(json.dumps({"motors": {"joint_1": {"center_tick": 2048}}, "note": "b"}))
+    assert calibration_identity(record)["id"] == first["id"] and len(first["id"]) == 8
+    record.write_text(json.dumps({"motors": {"joint_1": {"center_tick": 2049}}}))
+    assert calibration_identity(record)["id"] != first["id"]
+
+
+def test_identity_matches_the_rule_shared_with_elbo(tmp_path):
+    record = tmp_path / "elbo.json"
+    record.write_text(json.dumps({"motors": {"joint_1": {"center_tick": 2048}}}))
+    assert calibration_identity(record)["id"] == "4d810c15"  # the harness set's plan pins the same value in `elbo`
+
+
+def test_identity_date_comes_from_the_stops_file(tmp_path):
+    (tmp_path / "elbo.json").write_text('{"motors": {}}')
+    (tmp_path / "elbo.20261217T172912Z.stops.json").write_text("{}")
+    (tmp_path / "elbo.20261101T000000Z.stops.json").write_text("{}")
+    assert calibration_identity(tmp_path / "elbo.json")["date"] == "2026-12-17"
+
+
+def test_identity_date_is_none_without_a_stops_file(tmp_path):
+    (tmp_path / "elbo.json").write_text('{"motors": {}}')
+    assert calibration_identity(tmp_path / "elbo.json")["date"] is None
+
+
+def test_versions_names_both_repositories(tmp_path):
+    git("init", "-q", cwd=tmp_path)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x", cwd=tmp_path)
+    found = versions(tmp_path)
+    assert set(found) == {"elbo_lerobot", "elbo"}
+    assert found["elbo_lerobot"] == git("describe", "--always", "--dirty", cwd=tmp_path).strip()
+    assert found["elbo"]  # a commit prefix, a version string, or "not installed" in the desk environment
+
+
+def make_workspace(root: Path, follower: str, local_env: str | None = "SERIAL=1\n") -> Path:
+    (root / "calibration/elbo_tool").mkdir(parents=True)
+    (root / "calibration/elbo_tool/elbo.json").write_text(follower)
+    (root / "calibration/elbo_tool/elbo.20261217T172912Z.stops.json").write_text("{}")
+    (root / "calibration/elbo_tool/leader.json").write_text('{"motors": {}}')
+    (root / "calibration/leader.json").write_text("{}")
+    if local_env is not None:
+        (root / "local.env").write_text(local_env)
+    return root
+
+
+@pytest.fixture
+def remote(tmp_path):
+    """A private calibration repository: a clone whose origin is a local bare repository."""
+    bare = tmp_path / "remote.git"
+    git("init", "-q", "--bare", "-b", "main", str(bare), cwd=tmp_path)
+    repo = tmp_path / "elbo_calibration"
+    git("clone", "-q", str(bare), str(repo), cwd=tmp_path)
+    return bare, repo
+
+
+def test_backup_then_restore_round_trips(tmp_path, remote, monkeypatch):
+    bare, repo = remote
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "t")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "t@t")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "t")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "t@t")
+    a_ws = make_workspace(tmp_path / "a", '{"motors": {"joint_1": {"center_tick": 2048}}}')
+    backup(repo, "set1", a_ws)
+    message = git("log", "-1", "--format=%B", cwd=bare)
+    identity = calibration_identity(a_ws / "calibration/elbo_tool/elbo.json")["id"]
+    assert "set1" in message and identity in message
+
+    other = tmp_path / "other_clone"
+    git("clone", "-q", str(bare), str(other), cwd=tmp_path)
+    b_ws = tmp_path / "b"
+    b_ws.mkdir()
+    restore(other, "set1", b_ws)
+    assert (b_ws / "calibration/elbo_tool/elbo.json").read_text() == (a_ws / "calibration/elbo_tool/elbo.json").read_text()
+    assert (b_ws / "calibration/leader.json").is_file() and (b_ws / "local.env").is_file()
+
+
+def test_backup_with_no_change_makes_no_commit(tmp_path, remote):
+    bare, repo = remote
+    ws = make_workspace(tmp_path / "a", '{"motors": {}}')
+    backup(repo, "set1", ws)
+    before = git("rev-list", "--count", "HEAD", cwd=repo)
+    backup(repo, "set1", ws)
+    assert git("rev-list", "--count", "HEAD", cwd=repo) == before
+
+
+def test_backup_commits_without_a_configured_git_identity(tmp_path, remote):
+    bare, repo = remote  # the autouse fixture removed every global git identity
+    backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {}}'))
+    assert git("log", "-1", "--format=%an", cwd=bare).strip() == "set1"
+
+
+def test_backup_stages_only_its_own_set(tmp_path, remote):
+    bare, repo = remote
+    (repo / "README.md").write_text("notes\n")
+    git("add", "README.md", cwd=repo)
+    backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {}}'))
+    assert "README.md" not in git("show", "--name-only", "--format=", "HEAD", cwd=repo)
+    assert "README.md" in git("status", "--short", cwd=repo)
+
+
+def test_a_failed_push_is_reported_not_swallowed(tmp_path, remote):
+    bare, repo = remote
+    git("remote", "set-url", "origin", str(tmp_path / "gone.git"), cwd=repo)
+    with pytest.raises(RuntimeError, match="committed locally but not pushed"):
+        backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {}}'))
+    assert "set1" in git("log", "-1", "--format=%B", cwd=repo)
+
+
+def test_restore_keeps_an_existing_local_env(tmp_path, remote):
+    bare, repo = remote
+    backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {}}'))
+    b_ws = tmp_path / "b"
+    b_ws.mkdir()
+    (b_ws / "local.env").write_text("MINE=1\n")
+    restore(repo, "set1", b_ws)
+    assert (b_ws / "local.env").read_text() == "MINE=1\n"
+    assert (b_ws / "calibration/leader.json").is_file()
+
+
+def test_restore_of_an_unknown_set_lists_the_sets_that_exist(tmp_path, remote):
+    bare, repo = remote
+    backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {}}'))
+    with pytest.raises(SystemExit) as stop:
+        restore(repo, "set9", tmp_path / "b")
+    assert "set9" in str(stop.value) and "set1" in str(stop.value)
+
+
+def test_missing_calibration_names_the_restore_task(ui, tmp_path):
+    with pytest.raises(SystemExit) as stop:
+        ui.require_calibration({"follower": ("p", tmp_path / "none.json")})
+    assert "restore-calibration" in str(stop.value)

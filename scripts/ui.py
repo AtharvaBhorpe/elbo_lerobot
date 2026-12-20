@@ -57,6 +57,12 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 METRIC = re.compile(r"(?<!\S)(\w+):([0-9.e+-]+)([KMB]?)(?=\s|$)")
 
 
+def require_calibration(arms: dict) -> None:
+    """Exit with a message that names the way out when no arm has a calibration record on this computer."""
+    if not any(record.is_file() for _, record in arms.values()):
+        sys.exit("No calibration on this computer. Run `pixi run restore-calibration`, or `pixi run calibrate-follower` for a new arm.")
+
+
 def arguments(stage: str, request: dict) -> dict:
     """The pixi task's arguments by name, in the task's order: its defaults, the request, and what the UI decides."""
     values = {item["arg"]: item.get("default") for item in TASKS[stage].get("args", [])}
@@ -289,6 +295,5 @@ class Pipeline:
 
 
 if __name__ == "__main__":
-    if not any(record.is_file() for _, record in ARMS.values()):
-        sys.exit("Neither arm is calibrated. Run `pixi run calibrate-follower` first.")
+    require_calibration(ARMS)
     Pipeline().loop()

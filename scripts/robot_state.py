@@ -1,0 +1,42 @@
+"""Small facts about the robot computer: which calibration it holds and which software it runs.
+
+Imports neither LeRobot nor the arm plugin, so it works in every pixi environment.
+"""
+
+import hashlib
+import json
+import re
+import subprocess
+from importlib import metadata
+from pathlib import Path
+
+STOPS_DATE = re.compile(r"\.(\d{4})(\d{2})(\d{2})T\d{6}Z\.stops\.json$")
+
+
+def calibration_identity(record: Path) -> dict:
+    """A short id of the motor values in a calibrator record, and the date of its newest stops file (or None).
+
+    The id ignores everything but `motors`, so a note added to the file does not change it.
+    """
+    motors = json.loads(record.read_text())["motors"]
+    digest = hashlib.sha256(json.dumps(motors, sort_keys=True).encode()).hexdigest()
+    dates = [f"{m[1]}-{m[2]}-{m[3]}" for path in record.parent.glob(f"{record.stem}.*.stops.json") if (m := STOPS_DATE.search(path.name))]
+    return {"id": digest[:8], "date": max(dates, default=None)}
+
+
+def elbo_version() -> str:
+    """The commit the installed elbo-description was built from, its version if it has none, or "not installed"."""
+    try:
+        dist = metadata.distribution("elbo-description")
+    except metadata.PackageNotFoundError:
+        return "not installed"
+    if direct_url := dist.read_text("direct_url.json"):
+        if commit := json.loads(direct_url).get("vcs_info", {}).get("commit_id"):
+            return commit[:7]
+    return dist.version
+
+
+def versions(workspace: Path) -> dict[str, str]:
+    """What this computer runs: the workspace's git description and the elbo commit."""
+    described = subprocess.run(["git", "-C", str(workspace), "describe", "--always", "--dirty"], capture_output=True, text=True)
+    return {"elbo_lerobot": described.stdout.strip() or "unknown", "elbo": elbo_version()}
