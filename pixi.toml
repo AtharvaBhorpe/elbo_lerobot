@@ -11,7 +11,7 @@ pytest = ">=8,<9"
 evdev = "2.0.0.*"  # prebuilt: the PyPI package needs a compiler and kernel headers, which the Pi has not (pynput needs it)
 
 [pypi-dependencies]
-# Each environment adds its own extras to the same LeRobot version (the calibrate environment excepted, see below).
+# Each environment adds its own extras to the same LeRobot version.
 lerobot = { version = "==0.7.1", extras = ["core_scripts", "remote"] }
 foxglove-sdk = ">=0.25,<1"  # live 3D twin of both arms in the Foxglove app
 # Pinned so the Pi (linux-aarch64, records and uploads) and the laptop (linux-64, downloads and trains) run the same
@@ -26,16 +26,7 @@ lerobot = { version = "==0.7.1", extras = ["feetech"] }
 lerobot_robot_elbo = { path = "plugin", editable = true }  # the elbo_follower and elbo_leader types
 rustypot = "==1.16.0"  # the motor layer, the version the ported calibrator was tested with; the same on linux-64 and linux-aarch64
 # The arm's model and meshes (the twin) and the calibrator, from the elbo repository at a pinned commit.
-elbo-description = { git = "https://github.com/AtharvaBhorpe/elbo.git", rev = "af5bc5ff6aa45a8bd83d21e1e46e26319aa4b845", subdirectory = "src/elbo_description" }
-
-# The calibrator writes servo memory and has only run on LeRobot 0.6.1: 0.7.0 rewrote the motor layer
-# (FeetechMotorsBus.broadcast_ping is gone). It is not ported; the calibrate tasks run it in this environment.
-[feature.calibrate.dependencies]
-python = "3.12.*"
-
-[feature.calibrate.pypi-dependencies]
-lerobot = { version = "==0.6.1", extras = ["feetech"] }
-elbo-description = { git = "https://github.com/AtharvaBhorpe/elbo.git", rev = "af5bc5ff6aa45a8bd83d21e1e46e26319aa4b845", subdirectory = "src/elbo_description" }
+elbo-description = { git = "https://github.com/AtharvaBhorpe/elbo.git", rev = "19e5a200b7d7a5e137641445b14d69ff386d1df7", subdirectory = "src/elbo_description" }
 
 [feature.gpu]
 platforms = ["linux-64"]
@@ -47,7 +38,6 @@ lerobot = { version = "==0.7.1", extras = ["training", "diffusion", "smolvla"] }
 default = { features = ["arm", "gpu"], solve-group = "main" }
 robot = { features = ["arm"], solve-group = "main" }
 desk = { features = ["gpu"], solve-group = "main" }
-calibrate = { features = ["calibrate"], no-default-feature = true }
 
 # The devices of your machine (the two controller boards, the wrist camera, the Foxglove layout) are set in
 # `local.env`, which Git does not track: copy `local.env.example`. scripts/local_env.sh loads it.
@@ -70,16 +60,16 @@ description = "Identify which serial port belongs to an arm (unplug when prompte
 [feature.arm.tasks.check-arm]
 args = [{ arg = "arm", default = "follower" }]
 cmd = "python scripts/check_arm.py {{ arm }}"
-description = "Ping motors 1-7 and print their positions; read-only (arg: follower, leader or a port)"
+description = "Ping motors 1-7 and print their positions; a calibrated follower gets the calibrator's --check instead (also its stored calibration and alarms); read-only (arg: follower, leader or a port)"
 
-# Both arms are calibrated by the Elbo calibrator (the elbo-description package, run in the calibrate environment): each joint is moved by hand to both
+# Both arms are calibrated by the Elbo calibrator (the elbo-description package): each joint is moved by hand to both
 # stops. It rewrites the motors' stored zero and limits and asks before it does.
 [feature.arm.tasks.calibrate-follower]
-cmd = "pixi run -e calibrate python -m elbo_description.calibrate --port $ELBO_FOLLOWER_PORT --robot-id elbo --calibration-dir $ELBO_CALIBRATION_DIR/elbo_tool"
+cmd = "python -m elbo_description.calibrate --port $ELBO_FOLLOWER_PORT --robot-id elbo --calibration-dir $ELBO_CALIBRATION_DIR/elbo_tool"
 description = "Calibrate the follower; the result is stored in calibration/elbo_tool"
 
 [feature.arm.tasks.calibrate-leader]
-cmd = """pixi run -e calibrate python -m elbo_description.calibrate --port $ELBO_LEADER_PORT --robot-id leader --calibration-dir $ELBO_CALIBRATION_DIR/elbo_tool \
+cmd = """python -m elbo_description.calibrate --port $ELBO_LEADER_PORT --robot-id leader --calibration-dir $ELBO_CALIBRATION_DIR/elbo_tool \
   && python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT $ELBO_CALIBRATION_DIR/elbo_tool/leader.json $ELBO_CALIBRATION_DIR/elbo_tool/elbo.json $ELBO_CALIBRATION_DIR/leader.json"""
 description = "Calibrate the leader, then align it to the follower (calibrate the follower first)"
 
@@ -123,8 +113,8 @@ cmd = """mkdir -p $HOME/.config/systemd/user \
 description = "Install the Foxglove server as a user service that starts with the computer (run once on the robot computer)"
 
 # Refuse while the server runs a stage (it names it in .elbo-ui.stage in this folder while it does; a file left by a server that
-# crashed and whose process number is in use again is deleted by hand, as the refusal says). Otherwise stop the server, pull, install both
-# environments, install the unit file if it changed, start the server. A failure on the way still starts the server
+# crashed and whose process number is in use again is deleted by hand, as the refusal says). Otherwise stop the server, pull, install the
+# robot environment, install the unit file if it changed, start the server. A failure on the way still starts the server
 # again (with the code that is there), and the task then ends with an error so the failure is seen. That includes a start that fails.
 [feature.arm.tasks.update]
 cmd = """bash -c 'cd "$PIXI_PROJECT_ROOT"
@@ -137,13 +127,13 @@ fi
 status=0
 unit="$HOME/.config/systemd/user/elbo-ui.service"
 systemctl --user stop elbo-ui
-git pull --ff-only && pixi install -e robot && pixi install -e calibrate || status=1
+git pull --ff-only && pixi install -e robot || status=1
 if ! cmp -s deploy/elbo-ui.service "$unit"; then
   { mkdir -p "$(dirname "$unit")" && cp deploy/elbo-ui.service "$unit" && systemctl --user daemon-reload; } || status=1
 fi
 systemctl --user start elbo-ui || status=1
 exit $status'"""
-description = "Update the robot computer: refused while a stage runs; stop the server, git pull, install the environments and the unit, start the server again"
+description = "Update the robot computer: refused while a stage runs; stop the server, git pull, install the robot environment and the unit, start the server again"
 
 [feature.arm.tasks.teleoperate]
 depends-on = ["_follower-calibration", "_camera-setup"]

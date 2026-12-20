@@ -5,7 +5,7 @@ Description=Elbo Foxglove server (twin and buttons)
 
 [Service]
 WorkingDirectory=%h/Projects/elbo_lerobot
-# The stages the server starts run pixi again (`pixi run -e calibrate` inside the calibrate tasks).
+# The stages the server starts run pixi again (`pixi run -e robot <stage>`) and the programs their tasks call (git, v4l2-ctl).
 Environment=PATH=%h/.pixi/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.pixi/bin/pixi run -e robot ui
 Restart=on-failure

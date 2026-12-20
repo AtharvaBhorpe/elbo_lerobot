@@ -386,7 +386,7 @@ def _task(name):
 
 def test_update_stops_the_server_pulls_installs_and_starts_it_again():
     cmd = _task("update")
-    order = ["systemctl --user stop elbo-ui", "git pull --ff-only", "pixi install -e robot", "pixi install -e calibrate",
+    order = ["systemctl --user stop elbo-ui", "git pull --ff-only", "pixi install -e robot",
              "systemctl --user start elbo-ui"]
     positions = [cmd.index(part) for part in order]
     assert positions == sorted(positions)
@@ -1435,7 +1435,7 @@ def test_update_fails_when_the_final_start_fails(tmp_path):
 
 def test_update_succeeds_when_everything_works(tmp_path):
     status, calls = _update_run(tmp_path, start_status=0)
-    assert status == 0 and "pixi install -e calibrate" in calls
+    assert status == 0 and "pixi install -e robot" in calls
 
 
 def test_update_installs_a_changed_unit_before_it_starts_the_server(tmp_path):

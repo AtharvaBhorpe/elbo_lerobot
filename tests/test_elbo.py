@@ -212,9 +212,45 @@ def test_nothing_points_at_the_ros_workspace():
         assert "ELBO_ROS_WS" not in text and "Projects/elbo/" not in text and "PYTHONPATH" not in text
 
 
-def test_the_calibrator_runs_in_its_own_environment(ui):
+def test_the_calibrator_runs_in_the_environment_of_its_task(ui):
     for name in ("calibrate-follower", "calibrate-leader"):
-        assert "pixi run -e calibrate python -m elbo_description.calibrate" in ui.task_table()[name]["cmd"]
+        cmd = ui.task_table()[name]["cmd"]
+        assert cmd.startswith("python -m elbo_description.calibrate ") and "pixi" not in cmd
+
+
+@pytest.mark.parametrize("arm, has_record, checks", [("follower", True, True), ("follower", False, False), ("leader", True, False)])
+def test_check_arm_hands_a_calibrated_follower_to_the_calibrators_check(monkeypatch, tmp_path, arm, has_record, checks):
+    """A follower without a record (a new arm) and the leader (aligned away from its record) keep the ping."""
+    import os
+    import runpy
+
+    plugin = pytest.importorskip("lerobot_robot_elbo")
+    if has_record:
+        (tmp_path / "elbo_tool").mkdir()
+        (tmp_path / "elbo_tool" / "elbo.json").write_text("{}")
+    monkeypatch.setenv("ELBO_CALIBRATION_DIR", str(tmp_path))
+    monkeypatch.setenv("ELBO_FOLLOWER_PORT", "/dev/follower")
+    monkeypatch.setenv("ELBO_LEADER_PORT", "/dev/leader")
+    monkeypatch.setattr(sys, "argv", ["check_arm.py", arm])
+
+    class Called(Exception):
+        pass
+
+    def execv(path, args):
+        raise Called(args)
+
+    def elbo_bus(port, calibration):
+        raise Called(["ping", port])
+
+    monkeypatch.setattr(os, "execv", execv)
+    monkeypatch.setattr(plugin, "elbo_bus", elbo_bus)  # no serial port is opened
+    with pytest.raises(Called) as called:
+        runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "check_arm.py"))
+    if checks:
+        assert called.value.args[0][1:] == ["-m", "elbo_description.calibrate", "--port", "/dev/follower", "--robot-id", "elbo",
+                                            "--calibration-dir", str(tmp_path / "elbo_tool"), "--check"]
+    else:
+        assert called.value.args[0] == ["ping", f"/dev/{arm}"]
 
 
 def test_follower_record_is_read_from_this_workspace(monkeypatch, tmp_path):

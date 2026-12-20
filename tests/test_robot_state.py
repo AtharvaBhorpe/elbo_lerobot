@@ -46,6 +46,7 @@ def test_identity_date_comes_from_the_stops_file(tmp_path):
     (tmp_path / "elbo.json").write_text('{"motors": {}}')
     (tmp_path / "elbo.20261217T172912Z.stops.json").write_text("{}")
     (tmp_path / "elbo.20261101T000000Z.stops.json").write_text("{}")
+    (tmp_path / "elbo.20261219T000000Z.servo-before.json").write_text("{}")  # the calibrator's recovery data, not a stops file
     assert calibration_identity(tmp_path / "elbo.json")["date"] == "2026-12-17"
 
 
