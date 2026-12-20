@@ -10,16 +10,15 @@ LeRobot has no Elbo class, so `plugin/` adds two: `elbo_follower` and `elbo_lead
 
 ## Setup
 
-This workspace stands alone: the calibrator and the arm's model come from the [elbo](https://github.com/AtharvaBhorpe/elbo) repository as one pinned pixi dependency (`elbo-description`), so no clone of it is needed. There are four pixi environments; install the one that fits the computer:
+This workspace stands alone: the calibrator and the arm's model come from the [elbo](https://github.com/AtharvaBhorpe/elbo) repository as one pinned pixi dependency (`elbo-description`), so no clone of it is needed. There are three pixi environments; install the one that fits the computer:
 
 | Environment | For | Holds |
 | --- | --- | --- |
 | `robot` | The Raspberry Pi the arm is plugged into (the robot computer) | Motors, camera, LeRobot's control loops, the Foxglove server |
 | `desk` | A laptop that only looks, trains and serves the policy | `foxglove` (starts the Foxglove desktop app, which pixi does not install), `train`, `serve-policy` |
 | `default` | One computer with the arm plugged in that does everything | Both of the above. linux-64 only: the Pi cannot use it, it uses `robot` |
-| `calibrate` | Only the calibrator | LeRobot 0.6.1 (the other three use 0.7.1) |
 
-On the robot computer, in the order you do it (the `robot` and `calibrate` environments are the ones it needs; `pixi run -e robot update` installs both later):
+On the robot computer, in the order you do it (the `robot` environment is the one it needs; `pixi run -e robot update` installs it again later):
 
 1. The user must be in the `dialout` and `video` groups to open the arms and the camera. If it is not, an administrator runs `sudo usermod -aG dialout,video $USER`; log in again afterwards.
 2. Clone this repository to `~/Projects/elbo_lerobot` and install pixi so that it is at `~/.pixi/bin/pixi`. The service unit `deploy/elbo-ui.service` names exactly these two paths (`WorkingDirectory=%h/Projects/elbo_lerobot`, `ExecStart=%h/.pixi/bin/pixi run -e robot ui`).
@@ -72,11 +71,10 @@ Set your devices in `local.env`. Git does not track this file. `local.env.exampl
 
 ### Upgrading LeRobot
 
-`lerobot == 0.7.1` and Python 3.12 are pinned. Four other pins in `pixi.toml` depend on the LeRobot version, so check each by hand when it changes:
+`lerobot == 0.7.1` and Python 3.12 are pinned. Three other pins in `pixi.toml` depend on the LeRobot version, so check each by hand when it changes:
 
-- `rustypot == 1.16.0`: the motor layer, the version the ported Elbo calibrator was tested with (LeRobot 0.7.1 allows 1.13.1 up to, not including, 2); the same on linux-64 and on the Pi's linux-aarch64.
+- `rustypot == 1.16.0`: the motor layer, the version the Elbo calibrator was tested with and the lowest it accepts (LeRobot 0.7.1 allows 1.13.1 up to, not including, 2); the same on linux-64 and on the Pi's linux-aarch64.
 - `huggingface-hub == 1.33.0` and `datasets == 5.2.0`: pinned so that the Pi and the laptop read and write the same dataset format: the Pi records and uploads while a laptop downloads and trains. They are the newest LeRobot 0.7.1 allows on both platforms: huggingface-hub 2 is excluded by `diffusers`, which the `diffusion` extra brings.
-- The `calibrate` environment's `lerobot == 0.6.1`: the calibrator uses a motor call that 0.7.0 removed (`FeetechMotorsBus.broadcast_ping`), and it writes to the motors' memory, so it is not run on any other version.
 
 `foxglove-sdk` (the twin) is bounded by LeRobot too: 0.7.1 allows up to 0.32. The lock holds 0.25.3, the version the twin and the Foxglove layout were used with. Two task flags also depend on LeRobot: `record` passes `--dataset.no_stamp=true` (without it LeRobot appends the date and time to a new dataset's name, and the upload misses `$HF_USER/<name>`), and `train` and `train-resume` pass `--trackio.push_to_hub=false` (see section 4).
 
@@ -105,7 +103,7 @@ Datasets go from the robot computer to Hugging Face, and the laptop trains from 
 
 ## 1. Calibrate
 
-Both arms use the Elbo calibrator, which runs in its own pixi environment (`calibrate`, on LeRobot 0.6.1: 0.7.0 rewrote the motor layer the calibrator uses, and the other environments are on 0.7.1). You move each joint by hand to both stops.
+Both arms use the Elbo calibrator (from `elbo-description`, on the same LeRobot 0.7.1 as everything else). You move each joint by hand to both stops.
 It switches torque off, so support the arm. It rewrites the motors' stored zero and limits and asks before it does.
 
 ```bash
@@ -120,7 +118,17 @@ pixi run calibrate-leader
 - The leader's result is stored in `calibration/elbo_tool/leader.json` and `calibration/leader.json`. The second step of `calibrate-leader` aligns the leader to the follower, so the same pose on both arms gives the same joint angles.
 - Calibrate the follower first. After calibrating the follower again, run `pixi run align-leader` (the Foxglove log says so after Recalibrate follower: press Align leader).
 - Old datasets and policies do not fit a follower that was calibrated again.
-- After calibrating from a terminal, run `pixi run backup-calibration` (needs `ELBO_SET`). Only a calibration from the Foxglove buttons is backed up by itself, and `restore-calibration` refuses to overwrite a calibration that differs from the backup.
+- After calibrating from a terminal, run `pixi run backup-calibration` (needs `ELBO_SET`). Only a calibration from the Foxglove buttons is backed up by itself, and `restore-calibration` refuses to overwrite a calibration that differs from the backup. A backup takes the whole calibration folder, so it also keeps the calibrator's `*.servo-before.json` files: the values the motors held before each calibration run, saved before its first write, to recover from.
+- If a calibration fails, the calibrator writes the previous values back and says per joint whether they hold. Exit code 4 means the restore did not complete, or a joint's memory lock was found closed (its values may not survive a power cycle): its lines name the joints. Fix the cause (cable, power), then run `pixi run check-arm follower`, which runs the calibrator's read-only check for a follower that has a record: it compares the calibration stored in each motor with the record and shows alarms, and writes nothing.
+
+The first calibration after the move to LeRobot 0.7.1 (the calibrator has only run against simulated servos on it), on the follower, in this order:
+
+1. `pixi run check-arm follower`: the motors must hold the record (exit code 0).
+2. `pixi run calibrate-follower --joint gripper`, and decline at the end (anything but `WRITE_CALIBRATION`): it must say the previous calibration was restored and verified.
+3. `pixi run calibrate-follower --joint gripper` again, and accept.
+4. Switch the arm's power off and on, then `pixi run check-arm follower` again: the motors must hold the new record.
+
+Then align the leader and back up, as after every calibration from a terminal.
 
 ## 2. Foxglove: the twin and the buttons
 
@@ -141,7 +149,7 @@ The second command opens the layout **Elbo twin** from your Foxglove account on 
 - **Buttons** run the same tasks as sections 3 and 4: Teleoperate, and one tab each for Record, Replay, Train and Rollout. Edit the request beside a button first (dataset name, task text, episodes, policy). The server checks what you type: the dataset name takes letters, digits, `_`, `-` and `.`, and starts with a letter or digit; the task text takes letters, digits, spaces and `. , - _` (up to 200 characters); numbers must be in a sensible range.
 - **Train** only works on a computer that has the `train` task (the `default` environment). On the robot computer it is refused; train on the laptop from a terminal (section 4).
 - **Rollout** needs the laptop's policy server: run `serve-policy` there and paste the request it prints beside the button (section 4).
-- **Recalibrate follower / leader** need `RECALIBRATE` typed between the quotes of the request, because the old calibration stops fitting datasets and policies. The calibrator's questions appear in the log; type the answer beside the Answer button and press it (only during a recalibration; printable text, up to 100 characters). When it succeeds, the new calibration is backed up to the private calibration repository.
+- **Recalibrate follower / leader** need `RECALIBRATE` typed between the quotes of the request, because the old calibration stops fitting datasets and policies. The calibrator's questions appear in the log; type the answer beside the Answer button and press it (only during a recalibration; printable text, up to 100 characters). When the arm's record has changed at the end, the new calibration is backed up to the private calibration repository, also when the calibrator wrote it and then failed to switch the torque off (exit code 1). Exit code 4: the log says the restore of the previous calibration did not complete; the calibrator's lines above it name the joints.
 - **One stage at a time.** Another start is refused with "Press Stop first", from any laptop, and any connected laptop may press Stop. Stop ends the running stage; the server writes nothing to a motor, but the stage's own end may. Ending Teleoperate or Record with Stop lets the follower go slack (those stages switch its torque off when they end): support it first. After Rollout or Replay it holds until Release. If the stage does not end, press Stop once more after 2 seconds: it sends SIGTERM, and the time after that it kills the stage. While recording, the first Stop finishes and saves the dataset (the next one interrupts it), and Next episode / Redo episode do what the arrow keys do in a terminal.
 - **When a stage ends,** what the follower does depends on the stage. Teleoperate and Record switch its motors off, so it goes slack: support it before pressing Stop, and before the last episode of a recording ends. Replay and Rollout leave it powered at its last pose. After every stage that used the arms the server reads the follower's torque (nothing is written): any motor still on, for example after a stage that crashed or was killed, or a follower that does not answer, and the status says `holding`.
 - **Release** is the only button that lets a holding follower go slack, and it works only while the status says `holding` and no stage runs. Support the follower first, then press it. Nothing else starts while the follower is holding. If Release fails because the motors have no power or the port cannot be opened, the log says so and the follower is still counted as holding until the server can read it.
@@ -161,7 +169,7 @@ pixi run -e robot install-service
 
 It installs a systemd user unit that runs `pixi run -e robot ui`, with `~/.pixi/bin` on its `PATH` for the stages it starts. While idle the server never writes to a motor.
 
-- **Update:** `pixi run -e robot update` refuses while the server runs a stage (stop the stage first). The server names the running stage in `.elbo-ui.stage` in this folder; if the server crashed and left that file behind, the refusal names it: delete it and run `update` again. Otherwise it stops the server, pulls this repository (`git pull --ff-only`), installs the `robot` and `calibrate` environments, installs the unit file again if it changed, and starts the server again. If the pull or an install fails, the server still starts again with the code that is there, and the task ends with an error. It also ends with an error if the server does not start.
+- **Update:** `pixi run -e robot update` refuses while the server runs a stage (stop the stage first). The server names the running stage in `.elbo-ui.stage` in this folder; if the server crashed and left that file behind, the refusal names it: delete it and run `update` again. Otherwise it stops the server, pulls this repository (`git pull --ff-only`), installs the `robot` environment, installs the unit file again if it changed, and starts the server again. If the pull or an install fails, the server still starts again with the code that is there, and the task ends with an error. It also ends with an error if the server does not start.
 - **Log:** `journalctl --user -u elbo-ui -f`. If the server exits because there is no calibration on this computer, or because `ELBO_UI_HOST` names every address, the service is not restarted; fix the cause and run `systemctl --user restart elbo-ui`. A name in `ELBO_UI_HOST` that does not resolve yet (Tailscale still starting) is retried every 5 seconds.
 - **Lingering:** a user service only starts at boot if the user is allowed to linger. Check with `loginctl show-user $USER -p Linger`; it must read `Linger=yes`. If it reads `no`, an administrator runs `sudo loginctl enable-linger $USER`.
 - **Stopping the service during a stage** (`systemctl --user stop elbo-ui`, a reboot) ends that stage: the server ends it the way Stop does (a recording finishes and uploads; a stage already told to stop is not told again) and waits up to 120 seconds for it, also for what the stage does after its process ends (the torque read, a calibration backup, a stamp upload). Pressing Ctrl-C or stopping the service again during that wait is ignored, and the log says so. After a rollout or replay, or a stage that did not end in time, the follower stays powered; when the server is back the status says `holding`. Support the arm and press Release.
@@ -214,11 +222,13 @@ On one computer with the arm plugged in (`default`), the same tasks run without 
 Run so far:
 
 - The test suite, on a laptop in the `default`, `robot` and `desk` environments, with LeRobot 0.7.1.
-- On the Raspberry Pi 4 (Ubuntu, aarch64), with LeRobot 0.7.0, before the move to 0.7.1: installing the `robot` and `calibrate` environments, importing PyTorch and LeRobot, the calibrator's help text under LeRobot 0.6.1, and the test suite. To be repeated with 0.7.1 (the `calibrate` environment's packages did not change).
+- On the Raspberry Pi 4 (Ubuntu, aarch64), with LeRobot 0.7.0, before the move to 0.7.1: installing the `robot` environment, importing PyTorch and LeRobot, and the test suite. To be repeated with 0.7.1.
+- The calibrator on LeRobot 0.7.1, against simulated servos only (in the `elbo` repository); here, its help text.
 
 Not tested yet:
 
 - The Raspberry Pi checks above with LeRobot 0.7.1, rustypot 1.16.0 and datasets 5.2.0.
+- The calibrator on LeRobot 0.7.1 with the arm: its read-only check, a declined and an accepted calibration, and the restore (see section 1 for the order).
 - Every stage with the arm plugged into the Raspberry Pi: teleoperate, record at 30 frames per second, replay, rollout and recalibrate.
 - The service at boot, and `update`.
 - Uploading to and downloading from Hugging Face.
