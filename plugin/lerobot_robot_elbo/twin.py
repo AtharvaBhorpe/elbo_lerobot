@@ -1,4 +1,4 @@
-"""Live 3D twin of Elbo for the Foxglove app, served on ws://127.0.0.1:8765.
+"""Live 3D twin of Elbo for the Foxglove app, served on ws://<host>:8765 (this computer only, unless a host is given).
 
 Two copies of the Elbo model are shown on top of each other:
 
@@ -19,13 +19,15 @@ from importlib.resources import files
 from multiprocessing.connection import Client
 from pathlib import Path
 
+import cv2
 import foxglove
-from foxglove.channels import FrameTransformsChannel, JointStatesChannel, RawImageChannel
-from foxglove.messages import FrameTransform, FrameTransforms, JointState, JointStates, RawImage, Timestamp
+from foxglove.channels import CompressedImageChannel, FrameTransformsChannel, JointStatesChannel
+from foxglove.messages import CompressedImage, FrameTransform, FrameTransforms, JointState, JointStates, Timestamp
 
 ARMS = ("follower", "leader")
 RAD_PER_TICK = 2 * math.pi / 4096
 TICKS_PER_DEGREE = 4095 / 360  # LeRobot's degree scale
+JPEG_QUALITY = 80  # a raw 640x480 frame is ~1 MB: too much for Wi-Fi at 30 fps
 JAW_M_PER_RAD = 0.0115  # the two jaw joints follow the gripper in the model; Foxglove needs every joint listed
 MODEL_URL = "package://elbo_description/urdf/elbo.urdf"
 RELAY_SOCKET = f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/elbo_twin.sock"  # scripts/ui.py listens here
@@ -71,11 +73,11 @@ def _asset(uri: str) -> bytes | None:
 
 
 class Twin:
-    def __init__(self, port: int = 8765, **server_options):
-        self.server = foxglove.start_server(name="elbo", port=port, asset_handler=_asset, **server_options)
+    def __init__(self, host: str = "127.0.0.1", port: int = 8765, **server_options):
+        self.server = foxglove.start_server(name="elbo", host=host, port=port, asset_handler=_asset, **server_options)
         self.joints = {arm: JointStatesChannel(f"/{arm}/joint_states") for arm in ARMS}
         self.frames = FrameTransformsChannel("/tf")
-        self.images: dict[str, RawImageChannel] = {}
+        self.images: dict[str, CompressedImageChannel] = {}
         self.shown: set[str] = set()  # an arm without data gets no frame, so Foxglove does not draw it
 
     def pose(self, arm: str, radians: dict[str, float]) -> None:
@@ -90,11 +92,13 @@ class Twin:
         ]))
 
     def image(self, name: str, frame) -> None:
-        channel = self.images.get(name) or self.images.setdefault(name, RawImageChannel(f"/camera/{name}"))
-        if channel.has_sinks():  # a frame is ~1 MB: copy it only while someone watches
-            height, width = frame.shape[:2]
-            channel.log(RawImage(timestamp=Timestamp.from_epoch_secs(time.time()), frame_id=name, width=width,
-                                 height=height, encoding="rgb8", step=width * 3, data=frame.tobytes()))
+        """`frame` is RGB. It goes out as a JPEG, and is encoded only while someone watches."""
+        channel = self.images.get(name) or self.images.setdefault(name, CompressedImageChannel(f"/camera/{name}"))
+        if channel.has_sinks():
+            ok, jpeg = cv2.imencode(".jpg", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+            if ok:
+                channel.log(CompressedImage(timestamp=Timestamp.from_epoch_secs(time.time()), frame_id=name,
+                                            data=jpeg.tobytes(), format="jpeg"))
 
     def stop(self) -> None:
         self.server.stop()

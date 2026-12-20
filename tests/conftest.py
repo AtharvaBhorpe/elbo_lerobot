@@ -1,6 +1,13 @@
+import json
+import os
+import signal
 import sys
+import time
+import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 
@@ -14,3 +21,103 @@ def ui(monkeypatch):
     import ui
 
     return ui
+
+
+MOTORS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+
+
+class FakeBus:
+    """Stands in for `elbo_bus(...)`: calling it gives the bus, and every method called on the bus is recorded."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+        self.call_args: list[tuple[str, tuple, dict]] = []  # (method, positional arguments, keyword arguments)
+
+    def __call__(self, port, calibration, *args, **kwargs):
+        return self
+
+    def __getattr__(self, name):
+        def method(*args, **kwargs):
+            self.calls.append(name)
+            self.call_args.append((name, args, kwargs))
+            if name == "sync_read":
+                return {motor: 2048 for motor in MOTORS}
+
+        return method
+
+
+@pytest.fixture
+def fake_bus(ui, monkeypatch):
+    bus = FakeBus()
+    monkeypatch.setattr(ui, "elbo_bus", bus)
+    return bus
+
+
+class FakeCamera:
+    def __init__(self, *args):
+        pass
+
+    def read(self):
+        return True, np.zeros((480, 640, 3), np.uint8)
+
+    def release(self):
+        pass
+
+
+class PipelineHandle:
+    """A `ui.Pipeline` with a fake server, arms and camera, and the ways a test reaches it."""
+
+    def __init__(self, ui, pipeline, monkeypatch):
+        self.ui, self.pipeline, self.monkeypatch = ui, pipeline, monkeypatch
+
+    def __getattr__(self, name):
+        return getattr(self.pipeline, name)
+
+    def call(self, name: str, request: dict) -> dict:
+        """Invoke the handler of /pipeline/<name> the way the server would."""
+        handler = self.pipeline.handlers()[name]
+        return json.loads(handler(SimpleNamespace(payload=json.dumps(request).encode())))
+
+    def run_fake(self, stage: str, child: list[str], timeout: float = 5) -> None:
+        """Run `child` in place of the stage's pixi command, as the main loop would; returns once the stage runs."""
+        self.monkeypatch.setattr(self.ui, "command", lambda stage, values: child)
+        self.pipeline.pending = True
+        with warnings.catch_warnings():  # the server forks a stage from a threaded process, as it does in use
+            warnings.simplefilter("ignore", DeprecationWarning)
+            self.pipeline.run(stage, {})
+        assert wait_until(lambda: self.pipeline.stage == stage, timeout)
+
+    def wait_idle(self, timeout: float = 10) -> None:
+        assert wait_until(lambda: not self.pipeline.stage, timeout), f"{self.pipeline.stage} did not end in {timeout} s"
+
+    def wait_for_log(self, text: str, timeout: float = 5) -> bool:
+        return wait_until(lambda: text in self.pipeline.last_line, timeout)
+
+
+def wait_until(condition, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return condition()
+
+
+@pytest.fixture
+def pipeline(ui, fake_bus, monkeypatch, tmp_path):
+    """A Pipeline that serves nobody, reads fake arms and a fake camera, and holds a small calibration record."""
+    records = {}
+    for arm, path in {"follower": tmp_path / "elbo_tool/elbo.json", "leader": tmp_path / "elbo_tool/leader.json"}.items():
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"motors": {name: {"direction": 1, "center_tick": 2048} for name in MOTORS}}))
+        records[arm] = ("/dev/null", path)
+    monkeypatch.setattr(ui, "ARMS", records)
+    monkeypatch.setattr(ui, "RELAY_SOCKET", str(tmp_path / "relay.sock"))
+    monkeypatch.setattr(ui.foxglove, "start_server", lambda **options: SimpleNamespace(stop=lambda: None))
+    monkeypatch.setattr(ui.cv2, "VideoCapture", FakeCamera)
+    monkeypatch.setenv("ELBO_WRIST_CAM", "/dev/null")
+    handle = PipelineHandle(ui, ui.Pipeline(), monkeypatch)
+    yield handle
+    if handle.stage:  # a test that left a stage running
+        os.killpg(handle.pid, signal.SIGKILL)
+        handle.wait_idle()

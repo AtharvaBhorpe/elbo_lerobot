@@ -12,3 +12,4 @@ export ELBO_CAMERAS="${ELBO_CAMERAS:-{wrist: {type: opencv, index_or_path: $ELBO
 export ELBO_FOXGLOVE_LAYOUT="${ELBO_FOXGLOVE_LAYOUT:-}"
 export ELBO_CALIBRATION_DIR="${ELBO_CALIBRATION_DIR:-$PIXI_PROJECT_ROOT/calibration}"
 export ELBO_CALIBRATION_REPO="${ELBO_CALIBRATION_REPO:-$HOME/Projects/elbo_calibration}"
+export ELBO_ROBOT="${ELBO_ROBOT:-127.0.0.1}"

@@ -35,6 +35,7 @@ from foxglove.websocket import Capability, Service
 
 from lerobot_robot_elbo import elbo_bus
 from lerobot_robot_elbo.twin import RELAY_SOCKET, Twin, follower_record_path, load_record, ticks_to_radians
+from robot_state import calibration_identity, versions
 
 # stage: does it use the arms. A stage's request fields and their defaults are its pixi task's arguments.
 STAGES = {"teleoperate": True, "record": True, "replay": True, "train": False, "rollout": True}
@@ -45,6 +46,17 @@ def task_table() -> dict:
     manifest = tomllib.loads(Path("pixi.toml").read_text())
     features = manifest.get("feature", {})
     return {**manifest.get("tasks", {}), **features.get("arm", {}).get("tasks", {}), **features.get("gpu", {}).get("tasks", {})}
+
+
+def environment_tasks(environment: str) -> set[str]:
+    """The pixi tasks that `pixi run -e <environment>` finds: its features' tasks, and the top-level ones unless it leaves them out."""
+    manifest = tomllib.loads(Path("pixi.toml").read_text())
+    setting = manifest.get("environments", {}).get(environment, [])
+    features, leaves_out_default = (setting, False) if isinstance(setting, list) else (setting.get("features", []), setting.get("no-default-feature", False))
+    tasks = set() if leaves_out_default else set(manifest.get("tasks", {}))
+    for feature in features:
+        tasks |= set(manifest.get("feature", {}).get(feature, {}).get("tasks", {}))
+    return tasks
 
 
 TASKS = task_table()
@@ -96,7 +108,7 @@ class Pipeline:
     def __init__(self):
         services = [Service(f"/pipeline/{name}", schema=foxglove.ServiceSchema(f"/pipeline/{name}"), handler=handler)
                     for name, handler in self.handlers().items()]
-        self.twin = Twin(capabilities=[Capability.Services], supported_encodings=["json"], services=services)
+        self.twin = Twin(host=os.environ.get("ELBO_UI_HOST") or "127.0.0.1", capabilities=[Capability.Services], supported_encodings=["json"], services=services)
         self.log = LogChannel("/pipeline/log")
         self.twin.image("wrist_recorded", np.zeros((1, 1, 3), np.uint8))  # the topic exists before the first replay
         self.status = foxglove.Channel("/pipeline/status")
@@ -105,6 +117,9 @@ class Pipeline:
         self.stage, self.pid, self.terminal, self.started, self.last_line = None, None, None, time.time(), ""
         self.stopping = False
         self.buses, self.camera = {}, None
+        self.pending, self.requested = False, ""  # a start was accepted and its stage is not running yet
+        self.start_lock = threading.Lock()
+        self.version = versions(Path(__file__).parents[1])
         threading.Thread(target=self.relay, daemon=True).start()
 
     # --- services: called on the server's thread, so they only check and queue ---
@@ -115,10 +130,16 @@ class Pipeline:
 
         def start(stage):
             def handler(request) -> bytes:
-                if self.stage:
-                    raise RuntimeError(f"{self.stage} is running. Press Stop first.")
+                if stage not in environment_tasks(os.environ.get("PIXI_ENVIRONMENT_NAME", "default")):
+                    raise RuntimeError(f"{stage} is not available on this computer.")
                 values = arguments(stage, json.loads(request.payload or b"{}"))
-                self.requests.put((stage, values))
+                with self.start_lock:  # two laptops pressing at once: one gets in, the other is refused
+                    if self.stage:
+                        raise RuntimeError(f"{self.stage} is running. Press Stop first.")
+                    if self.pending:
+                        raise RuntimeError(f"{self.requested} is starting.")
+                    self.pending, self.requested = True, stage
+                    self.requests.put((stage, values))
                 return reply(" ".join(command(stage, values)))
             return handler
 
@@ -154,6 +175,7 @@ class Pipeline:
         if self.pid == 0:
             os.execvp(argv[0], argv)
         self.started, self.stopping, self.stage = time.time(), False, stage
+        self.pending = False
         threading.Thread(target=self.read_output, args=(stage,), daemon=True).start()
 
     def read_output(self, stage: str) -> None:
@@ -253,20 +275,26 @@ class Pipeline:
         else:
             time.sleep(1 / 30)
 
-    def publish_status(self) -> None:
+    def status_message(self) -> dict:
         datasets = {}
         for info in Path("datasets").glob("*/meta/info.json"):
             datasets[info.parts[1]] = json.loads(info.read_text()).get("total_episodes")
-        self.status.log({
+        record = ARMS["follower"][1]
+        return {
             "stage": self.stage or "idle",
             "seconds": round(time.time() - self.started) if self.stage else 0,
             "last_line": self.last_line,
             "datasets": datasets,  # name: episodes
             "trained": sorted(path.parts[2] for path in Path("outputs/train").glob("*/checkpoints/last")),
-        })
+            "version": self.version,
+            "calibration": calibration_identity(record) if record.is_file() else {"id": "", "date": None},
+        }
+
+    def publish_status(self) -> None:
+        self.status.log(self.status_message())
 
     def loop(self) -> None:
-        print("Open Foxglove with `pixi run foxglove` (ws://127.0.0.1:8765). Ctrl-C to stop.")
+        print(f"Open Foxglove with `pixi run foxglove` (ws://{os.environ.get('ELBO_UI_HOST') or '127.0.0.1'}:8765). Ctrl-C to stop.")
         published = 0.0
         try:
             while True:

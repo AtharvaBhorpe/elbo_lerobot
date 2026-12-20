@@ -104,8 +104,8 @@ description = "Copy this set's calibration from the private calibration reposito
 cmd = "v4l2-ctl -d $ELBO_WRIST_CAM --set-ctrl=exposure_dynamic_framerate=0"
 
 [tasks.foxglove]
-cmd = "foxglove-studio 'foxglove://open?ds=foxglove-websocket&ds.url=ws://127.0.0.1:8765/&layoutId='$ELBO_FOXGLOVE_LAYOUT"
-description = "Open the Foxglove desktop app on the live twin with the Elbo layout (run it while `ui` or a task runs)"
+cmd = "foxglove-studio 'foxglove://open?ds=foxglove-websocket&ds.url=ws://'$ELBO_ROBOT':8765/&layoutId='$ELBO_FOXGLOVE_LAYOUT"
+description = "Open the Foxglove desktop app on the live twin with the Elbo layout; ELBO_ROBOT names the computer that runs `ui` (default: this one)"
 
 [feature.arm.tasks.ui]
 cmd = "python scripts/ui.py"
