@@ -230,9 +230,11 @@ description = "Serve a trained policy to the robot computer's rollout (args: nam
 
 # The policy runs on a laptop: `pixi run -e desk serve-policy <name> [policy]` there prints the request for the Rollout
 # button, with `server`, the laptop's Tailscale address. Diffusion cannot run that way (refused by the Foxglove server).
-# The follower is left holding where it is when the rollout ends (torque on, no move back to the start): the Foxglove
-# server releases it when the rollout finished or was stopped, and keeps it held when the laptop or the network went away
-# (scripts/ui.py). A policy moves a joint at most 5 degrees (gripper: 5 % of travel) per step, whatever it asks for.
+# However the rollout ends (finished, stopped, the laptop or the network gone), the follower is left holding where it is:
+# torque on, no move back to the start. The Foxglove server then reads its torque and shows "holding" while a motor is on
+# (scripts/ui.py); it goes slack only when a person supports it and presses Stop. A rollout that never switched the
+# follower on (no policy server) leaves it as it was. A policy moves a joint at most 5 degrees (gripper: 5 % of travel)
+# per step, whatever it asks for.
 # SmolVLA reads the task text: pass the instruction the dataset was recorded with.
 [feature.arm.tasks.rollout]
 args = [

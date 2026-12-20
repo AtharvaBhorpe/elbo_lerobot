@@ -1,6 +1,7 @@
 """The Foxglove server as the Pi runs it: bound to a chosen address, one stage at a time, no motor written while idle."""
 
 import json
+import os
 import shlex
 import shutil
 import sys
@@ -406,11 +407,12 @@ def test_a_finished_recording_is_stamped_and_the_stamp_uploaded(pipeline, datase
     assert uploads == ["cube"]
 
 
-def test_a_dataset_keeps_its_first_stamp_and_nothing_is_uploaded(pipeline, datasets, uploads):
+def test_a_dataset_keeps_its_first_stamp_and_uploads_it_again(pipeline, datasets, uploads):
+    """A first recording whose push failed stamped only here; the next one that ends well puts the stamp on the Hub."""
     make_dataset(datasets, "cube", stamp="aaaaaaaa")
     pipeline.run_fake("record", child=["true"], values={"name": "cube"})
     pipeline.wait_idle()
-    assert json.loads((datasets / "cube/meta/elbo_calibration.json").read_text()) == {"follower": "aaaaaaaa"} and uploads == []
+    assert json.loads((datasets / "cube/meta/elbo_calibration.json").read_text()) == {"follower": "aaaaaaaa"} and uploads == ["cube"]
 
 
 def test_a_failed_stamp_upload_is_a_warning_and_the_server_goes_on(pipeline, ui, monkeypatch, datasets):
@@ -551,31 +553,80 @@ def test_a_download_in_staging_is_not_listed_as_a_dataset(pipeline, ui, monkeypa
 # --- rollout with the policy on a laptop, and the follower held when it goes away ---
 
 HOLDING = "The rollout ended on its own. The follower is holding its position. Support it, then press Stop."
+FINISHED = "The rollout finished. The follower is holding its position. Support it, then press Stop."
+STOPPED = "Rollout stopped. The follower is holding its position. Support it, then press Stop again."
+MOTORS_ON = "The follower's motors are on. It is holding its position. Support it, then press Stop."
 WRITES = {"disable_torque", "enable_torque", "write", "sync_write"}
 
 
-def test_rollout_that_dies_leaves_the_arm_held(pipeline, fake_bus):
+@pytest.fixture
+def powered(pipeline, fake_bus):
+    """The follower's torque reads on from now (the server started beside a slack one)."""
+    fake_bus.torque = 1
+
+
+@pytest.fixture
+def powered_at_start(fake_bus):
+    fake_bus.torque = 1
+
+
+@pytest.fixture
+def unreadable_at_start(fake_bus):
+    fake_bus.failures["sync_read"] = ConnectionError("Failed to sync read 'Torque_Enable'")
+
+
+def test_rollout_that_dies_leaves_the_arm_held(pipeline, powered, fake_bus):
     pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
     assert pipeline.holding and "disable_torque" not in fake_bus.calls
     assert pipeline.status_message()["stage"] == "holding"
     assert pipeline.status_message()["holding"] is True and pipeline.wait_for_log(HOLDING)
 
 
-def test_stop_releases_a_held_arm(pipeline, fake_bus):
+def test_stop_releases_a_held_arm(pipeline, powered, fake_bus):
     pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
     pipeline.call("stop", {})
     assert not pipeline.holding and "disable_torque" in fake_bus.calls
     assert pipeline.status_message()["stage"] == "idle" and pipeline.status_message()["holding"] is False
 
 
-def test_nothing_starts_while_holding(pipeline):
+def test_nothing_starts_while_holding(pipeline, powered):
     pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
     with pytest.raises(RuntimeError, match="holding"):
         pipeline.call("teleoperate", {})
 
 
-def test_rollout_that_finishes_releases_the_arm(pipeline, fake_bus):
+def test_a_rollout_that_finishes_holds_a_powered_follower(pipeline, powered, fake_bus):
     pipeline.run_fake("rollout", child=["true"]); pipeline.wait_idle()
+    assert pipeline.holding and "disable_torque" not in fake_bus.calls and pipeline.wait_for_log(FINISHED)
+
+
+@pytest.mark.parametrize("child", [["true"], ["false"]])
+def test_a_rollout_that_ends_with_a_slack_follower_goes_idle(pipeline, fake_bus, child):
+    """Finished with the torque off, or failed before the follower was switched on (no policy server, a failed dependency task)."""
+    pipeline.run_fake("rollout", child=child); pipeline.wait_idle()
+    assert not pipeline.holding and pipeline.status_message()["stage"] == "idle"
+    assert not set(fake_bus.calls) & WRITES and fake_bus.call_args[-2][1] == ("Torque_Enable",)  # it looked, and wrote nothing
+    pipeline.call("teleoperate", {})
+
+
+def test_a_rollout_whose_follower_cannot_be_read_afterwards_holds(pipeline, fake_bus):
+    fake_bus.failures["sync_read"] = ConnectionError("Failed to sync read 'Torque_Enable'")
+    pipeline.run_fake("rollout", child=["true"]); pipeline.wait_idle()
+    assert pipeline.holding and pipeline.status_message()["stage"] == "holding"
+
+
+def test_a_rollout_killed_by_a_signal_holds(pipeline, powered, fake_bus):
+    pipeline.run_fake("rollout", child=["sh", "-c", "kill -9 $$"]); pipeline.wait_idle()
+    assert pipeline.holding and "disable_torque" not in fake_bus.calls and pipeline.wait_for_log(HOLDING)
+
+
+def test_stop_during_a_rollout_holds_and_a_second_stop_releases(pipeline, powered, fake_bus):
+    pipeline.run_fake("rollout", child=["sh", "-c", "trap 'exit 0' INT; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
+    assert pipeline.wait_for_log("trap set")  # Ctrl-C once the trap is set (the logged command line does not contain these words)
+    assert pipeline.call("stop", {}) == {"message": STOPPED}
+    pipeline.wait_idle()
+    assert pipeline.holding and "disable_torque" not in fake_bus.calls and pipeline.wait_for_log(STOPPED)
+    pipeline.call("stop", {})
     assert not pipeline.holding and "disable_torque" in fake_bus.calls
 
 
@@ -584,7 +635,7 @@ def test_diffusion_is_refused_for_rollout(ui):
         ui.arguments("rollout", {"name": "x", "policy": "diffusion", "server": "laptop"})
 
 
-def test_the_refusal_while_holding_says_what_to_do(pipeline, monkeypatch):
+def test_the_refusal_while_holding_says_what_to_do(pipeline, powered, monkeypatch):
     monkeypatch.setenv("PIXI_ENVIRONMENT_NAME", "default")  # every stage is available
     pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
     for stage, request in (("train", {"name": "x"}), ("rollout", {"name": "x", "server": "laptop"})):
@@ -593,24 +644,17 @@ def test_the_refusal_while_holding_says_what_to_do(pipeline, monkeypatch):
     assert pipeline.requests.qsize() == 0 and not pipeline.pending
 
 
-def test_a_rollout_stopped_by_a_person_is_released_whatever_its_exit_code(pipeline, fake_bus):
-    pipeline.run_fake("rollout", child=["sh", "-c", "trap 'exit 3' INT; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
-    assert pipeline.wait_for_log("trap set")  # Ctrl-C once the trap is set (the logged command line does not contain these words)
-    pipeline.call("stop", {})
-    pipeline.wait_idle()
-    assert pipeline.wait_for_log("rollout ended with exit code 3")
-    assert not pipeline.holding and "disable_torque" in fake_bus.calls
-
-
-def test_other_stages_that_fail_do_not_hold(pipeline, fake_bus):
+def test_other_stages_that_fail_do_not_hold(pipeline, powered, fake_bus):
     pipeline.run_fake("teleoperate", child=["false"]); pipeline.wait_idle()
     assert not pipeline.holding and "disable_torque" not in fake_bus.calls
 
 
-def test_a_release_that_fails_keeps_holding_and_stop_can_be_pressed_again(pipeline, fake_bus):
+def test_a_release_that_fails_keeps_holding_and_stop_can_be_pressed_again(pipeline, powered, fake_bus, monkeypatch):
     pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
     fake_bus.failures["disable_torque"] = ConnectionError("motor ID 3 did not answer")
-    with pytest.raises(RuntimeError, match="still holding"):
+    say = pipeline.pipeline.say  # another line is logged right after each one: the reply must carry the release's own error
+    monkeypatch.setattr(pipeline.pipeline, "say", lambda text, *args, **kwargs: (say(text, *args, **kwargs), setattr(pipeline.pipeline, "last_line", "x")))
+    with pytest.raises(RuntimeError, match="still holding: motor ID 3 did not answer"):
         pipeline.call("stop", {})
     assert pipeline.holding and pipeline.status_message()["stage"] == "holding"
     assert pipeline.wait_for_log("motor ID 3 did not answer")
@@ -619,14 +663,9 @@ def test_a_release_that_fails_keeps_holding_and_stop_can_be_pressed_again(pipeli
     assert not pipeline.holding
 
 
-def test_a_rollout_whose_release_fails_stays_held(pipeline, fake_bus):
-    fake_bus.failures["connect"] = ConnectionError("Could not connect on port '/dev/null'")
-    pipeline.run_fake("rollout", child=["true"]); pipeline.wait_idle()
-    assert pipeline.holding and pipeline.status_message()["stage"] == "holding"
-
-
-def test_release_takes_the_port_from_the_idle_view_and_writes_only_the_torque(pipeline, fake_bus):
+def test_release_takes_the_port_from_the_idle_view_and_writes_only_the_torque(pipeline, powered, fake_bus):
     pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
+    fake_bus.calls.clear(); fake_bus.call_args.clear()
     pipeline.show_arms()  # the idle view reads both arms while the follower holds: nothing is written
     assert not set(fake_bus.calls) & WRITES and pipeline.buses
     pipeline.call("stop", {})
@@ -635,18 +674,8 @@ def test_release_takes_the_port_from_the_idle_view_and_writes_only_the_torque(pi
     assert [kwargs for name, _, kwargs in fake_bus.call_args if name == "disconnect"] == [{"disable_torque": False}] * 3
 
 
-@pytest.fixture
-def follower_powered(fake_bus):
-    fake_bus.torque = 1
-
-
-@pytest.fixture
-def follower_unreadable(fake_bus):
-    fake_bus.failures["sync_read"] = ConnectionError("Failed to sync read 'Torque_Enable'")
-
-
-def test_a_server_that_starts_beside_a_powered_follower_holds(follower_powered, pipeline):
-    assert pipeline.holding and pipeline.status_message()["stage"] == "holding" and pipeline.last_line == HOLDING
+def test_a_server_that_starts_beside_a_powered_follower_holds(powered_at_start, pipeline):
+    assert pipeline.holding and pipeline.status_message()["stage"] == "holding" and pipeline.last_line == MOTORS_ON
     assert [name for name, _, _ in pipeline.startup_calls] == ["connect", "sync_read", "disconnect"]  # one read, nothing written
     assert pipeline.startup_calls[1][1] == ("Torque_Enable",) and pipeline.startup_calls[2][2] == {"disable_torque": False}
     with pytest.raises(RuntimeError, match="holding"):
@@ -657,11 +686,11 @@ def test_a_server_that_starts_beside_a_slack_follower_does_not_hold(pipeline):
     assert not pipeline.holding and pipeline.status_message()["stage"] == "idle"
 
 
-def test_a_follower_that_cannot_be_read_at_start_is_not_held(follower_unreadable, pipeline):
+def test_a_follower_that_cannot_be_read_at_start_is_not_held(unreadable_at_start, pipeline):
     assert not pipeline.holding
 
 
-def test_the_status_goes_out_while_holding(pipeline, monkeypatch):
+def test_the_status_goes_out_while_holding(pipeline, powered, monkeypatch):
     pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
     sent = []
     monkeypatch.setattr(pipeline.pipeline, "publish_status", lambda: sent.append(pipeline.status_message()))
@@ -681,6 +710,48 @@ class FirstEmptyThenStop:
         if self.looks > 1:
             raise KeyboardInterrupt
         return True
+
+
+@pytest.mark.parametrize("field, value", [("server", "my laptop"), ("server", "-oProxyCommand=x"), ("server", "a'b"), ("server", "a/b"),
+                                          ("server", ""), ("name", "a b"), ("name", "-x")])
+def test_a_rollout_with_a_bad_name_or_server_is_refused_before_it_is_queued(pipeline, field, value):
+    with pytest.raises(ValueError, match=field):
+        pipeline.call("rollout", {"name": "cube", "server": "laptop", field: value})
+    assert pipeline.requests.qsize() == 0 and not pipeline.pending
+
+
+@pytest.mark.parametrize("server", ["100.64.0.9", "my-laptop", "my-laptop.tail1234.ts.net"])
+def test_a_tailscale_address_or_name_is_a_good_server(ui, server):
+    assert ui.arguments("rollout", {"name": "cube", "server": server})["server"] == server
+
+
+def test_the_hub_stamp_lookup_shows_as_a_state(pipeline, ui, monkeypatch, datasets):
+    inside, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(ui, "hub_calibration", lambda name: (inside.set(), release.wait(10), None)[2])
+    pipeline.call("rollout", {"name": "cube", "server": "laptop"})
+    try:
+        assert inside.wait(5)
+        refused_with(pipeline, r"Looking up cube on Hugging Face\. Wait until it is done\.")
+        assert pipeline.status_message()["stage"] == "looking up cube"
+    finally:
+        release.set()
+    assert wait_until(lambda: pipeline.requests.qsize() == 1, 5) and pipeline.status_message()["stage"] == "idle"
+
+
+def children() -> set[int]:
+    """The live child processes of this test process."""
+    found = set()
+    for path in Path(f"/proc/{os.getpid()}/task").glob("*/children"):
+        found |= {int(pid) for pid in path.read_text().split()}
+    return found
+
+
+def test_a_stage_whose_program_does_not_exist_ends_and_leaves_nothing_running(pipeline):
+    before = children()
+    pipeline.run_fake("train", child=["elbo-no-such-program"])
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log("elbo-no-such-program did not start") and pipeline.wait_for_log("train ended with exit code 127")
+    assert children() <= before
 
 
 def test_rollout_asks_the_laptop_and_holds_on_disconnect():
