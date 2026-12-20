@@ -96,6 +96,58 @@ def test_free_deletes_a_dataset_that_is_pushed(tmp_path, monkeypatch):
     assert not (tmp_path / "cube").exists()
 
 
+@pytest.fixture
+def stamp_hub(monkeypatch):
+    """The Hub's calibration stamp: `state["hub"]` (None: none there). An upload puts the local stamp there unless `state["fail"]`."""
+    state = {"hub": None, "fail": None, "uploads": [], "keep": False}
+
+    def upload(name, root):
+        state["uploads"].append(name)
+        if state["fail"]:
+            raise state["fail"]
+        if not state["keep"]:
+            state["hub"] = dataset_calibration(root / name)
+
+    monkeypatch.setattr(datasets_hub, "hub_calibration", lambda name: state["hub"])
+    monkeypatch.setattr(datasets_hub, "upload_stamp", upload)
+    return state
+
+
+def test_free_deletes_a_dataset_whose_stamp_is_on_the_hub(tmp_path, monkeypatch, stamp_hub):
+    write_info(tmp_path / "cube", 5)
+    stamp_dataset(tmp_path / "cube", "aaaaaaaa")
+    hub_has(monkeypatch, 5)
+    stamp_hub["hub"] = "aaaaaaaa"
+    datasets_hub.free("cube", tmp_path)
+    assert not (tmp_path / "cube").exists() and stamp_hub["uploads"] == []
+
+
+def test_free_uploads_a_stamp_the_hub_lacks_and_deletes_once_it_is_there(tmp_path, monkeypatch, stamp_hub):
+    """A recording ended with a second Stop: LeRobot uploaded it but exited non-zero, so the stamp stayed here only."""
+    write_info(tmp_path / "cube", 5)
+    stamp_dataset(tmp_path / "cube", "aaaaaaaa")
+    hub_has(monkeypatch, 5)
+    datasets_hub.free("cube", tmp_path)
+    assert not (tmp_path / "cube").exists() and stamp_hub["uploads"] == ["cube"]
+
+
+@pytest.mark.parametrize("case", ["upload fails", "upload does not show", "hub has another"])
+def test_free_refuses_while_the_stamp_is_not_on_the_hub(tmp_path, monkeypatch, stamp_hub, case):
+    write_info(tmp_path / "cube", 5)
+    stamp_dataset(tmp_path / "cube", "aaaaaaaa")
+    hub_has(monkeypatch, 5)
+    if case == "upload fails":
+        stamp_hub["fail"] = OSError("no network")
+    elif case == "upload does not show":
+        stamp_hub["keep"] = True
+    else:
+        stamp_hub["hub"] = "bbbbbbbb"
+    with pytest.raises(RuntimeError, match="calibration stamp of cube is not on Hugging Face yet; nothing was deleted"):
+        datasets_hub.free("cube", tmp_path)
+    assert (tmp_path / "cube/meta/elbo_calibration.json").is_file()
+    assert stamp_hub["uploads"] == ([] if case == "hub has another" else ["cube"])  # another stamp there is never overwritten
+
+
 def test_is_pushed_when_the_counts_match(tmp_path, monkeypatch):
     write_info(tmp_path / "cube", 5)
     hub_has(monkeypatch, 5)

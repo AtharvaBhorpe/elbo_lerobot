@@ -69,7 +69,7 @@ UNREAD_ENDED = ("{stage} ended and the follower's torque could not be read. It i
 HOLD_STOP = "The follower is holding its position. Support it, then press Release."
 STOPPING = "Stopping. The follower will hold its position. Support it, then press Release."
 NOT_HOLDING = "The follower is not holding."
-TASK_TEXT = re.compile(r"[A-Za-z0-9 .,_-]{0,200}")  # the instruction goes between quotes in a shell command
+TASK_TEXT = re.compile(r"([A-Za-z0-9][A-Za-z0-9 .,_-]{0,199})?")  # the instruction goes between quotes in a shell command
 NUMBERS = {"episodes": (1, 1000, True), "episode": (0, 100000, True), "duration": (1, 3600, False), "steps": (1, 1000000, True)}  # low, high, whole
 CONFIG_EXIT = 78  # the server cannot start as configured (no calibration, a host that means every address): the unit does not restart it
 SHUTDOWN_WAIT = 120  # seconds a server that is told to stop waits for the running stage to end; the unit's TimeoutStopSec is longer
@@ -95,11 +95,20 @@ def environment_tasks(environment: str) -> set[str]:
     return tasks
 
 
+def calibration_dir() -> Path:
+    """Both arms' calibration (ELBO_CALIBRATION_DIR, set by pixi; default calibration/ in this workspace)."""
+    return Path(os.environ.get("ELBO_CALIBRATION_DIR") or Path(__file__).parents[1] / "calibration")
+
+
+def leader_record_path() -> Path:
+    return calibration_dir() / "elbo_tool" / "leader.json"
+
+
 TASKS = task_table()
 RECORD_KEYS = {"next_episode": b"n", "redo_episode": b"r"}  # LeRobot reads these from the stage's terminal
 ARMS = {
     "follower": (os.environ["ELBO_FOLLOWER_PORT"], follower_record_path()),
-    "leader": (os.environ["ELBO_LEADER_PORT"], Path("calibration/elbo_tool/leader.json")),
+    "leader": (os.environ["ELBO_LEADER_PORT"], leader_record_path()),
 }
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 METRIC = re.compile(r"(?<!\S)(\w+):([0-9.e+-]+)([KMB]?)(?=\s|$)")
@@ -182,7 +191,8 @@ def arguments(stage: str, request: dict) -> dict:
     if "private" in values:
         values["private"] = str(values["private"]).lower()  # what the shell command gets is exactly true or false
     if "task" in values and not TASK_TEXT.fullmatch(str(values["task"])):
-        raise ValueError(f"Invalid task {values['task']!r}: use letters, digits, spaces and . , - _ only, at most 200 characters.")
+        raise ValueError(f"Invalid task {values['task']!r}: use letters, digits, spaces and . , - _ only, starting with a letter or digit, "
+                         f"at most 200 characters.")
     for field in NUMBERS.keys() & values.keys():
         if values[field] != "" or field != "steps":  # steps is empty when the task should pick the policy's own
             values[field] = number(field, values[field])
@@ -592,7 +602,7 @@ class Pipeline:
         try:
             set_name, repo = calibration_set(), calibration_repo()
             identity = calibration_identity(ARMS[arm][1])["id"]
-            backup(repo, set_name, Path(__file__).parents[1])
+            backup(repo, set_name, Path(__file__).parents[1], calibration_dir())
         except (Exception, SystemExit) as error:  # the backup module exits for an unset ELBO_SET, a bad set name or a missing repository
             self.say(f"The new {arm} calibration is saved on this computer but NOT backed up: {error}", LogLevel.Error)
         else:

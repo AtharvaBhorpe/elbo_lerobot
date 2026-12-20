@@ -404,10 +404,11 @@ def backups(ui, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
-def test_successful_calibration_is_backed_up(pipeline, backups, stage, tmp_path):
+def test_successful_calibration_is_backed_up(pipeline, backups, stage, tmp_path, monkeypatch):
+    monkeypatch.setenv("ELBO_CALIBRATION_DIR", str(tmp_path / "cal"))
     pipeline.run_fake(stage, child=["true"])
     pipeline.wait_idle()
-    assert backups == [(tmp_path / "calibration_repo", "set1", ROOT)]
+    assert backups == [(tmp_path / "calibration_repo", "set1", ROOT, tmp_path / "cal")]
     assert "backed up" in pipeline.last_line and "NOT" not in pipeline.last_line
 
 
@@ -1415,3 +1416,33 @@ def test_the_replay_command_is_one_the_installed_lerobot_accepts(monkeypatch):
 def test_a_successful_follower_calibration_says_to_align_the_leader(pipeline, backups):
     pipeline.run_fake("calibrate-follower", child=["true"]); pipeline.wait_idle()
     assert pipeline.wait_for_log("press Align leader")
+
+
+# --- the calibration folder is ELBO_CALIBRATION_DIR everywhere ---
+
+
+def test_the_leader_record_is_in_the_calibration_folder(ui, monkeypatch, tmp_path):
+    monkeypatch.setenv("ELBO_CALIBRATION_DIR", str(tmp_path))
+    assert ui.leader_record_path() == tmp_path / "elbo_tool/leader.json"
+
+
+@pytest.mark.parametrize("name", ["calibrate-follower", "calibrate-leader", "align-leader", "_follower-calibration",
+                                  "teleoperate", "teleoperate-cameras", "record"])
+def test_every_task_finds_the_calibration_in_the_calibration_folder(name):
+    cmd = _task(name)
+    assert not re.search(r"(?<![.\w$/])calibration[/ ]|calibration_dir=calibration\b", cmd), cmd
+    assert "$ELBO_CALIBRATION_DIR" in cmd
+
+
+def test_touch_poses_writes_into_the_calibration_folder():
+    assert 'os.environ.get("ELBO_CALIBRATION_DIR"' in (ROOT / "scripts/touch_poses.py").read_text()
+
+
+@pytest.mark.parametrize("task", ["-x", " Pick", ".dot", ",a", "_a"])
+def test_a_task_must_start_with_a_letter_or_digit(ui, task):
+    with pytest.raises(ValueError, match="task"):
+        ui.arguments("record", {"name": "cube", "task": task})
+
+
+def test_an_empty_task_is_still_allowed_for_rollout(ui):
+    assert ui.arguments("rollout", {"name": "cube", "server": "laptop"})["task"] == ""

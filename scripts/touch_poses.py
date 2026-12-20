@@ -14,7 +14,7 @@ POSES = [
     "gripper pointing straight DOWN, jaw tips on the table, as CLOSE to the base as it can",
     "gripper TILTED about 45 degrees forward, jaw tips on the table, at a middle distance",
 ]
-OUT = Path("calibration/touch_poses.json")
+OUT = Path(os.environ.get("ELBO_CALIBRATION_DIR") or "calibration") / "touch_poses.json"
 
 bus = elbo_bus(os.environ["ELBO_FOLLOWER_PORT"], {})
 bus.connect(handshake=False)

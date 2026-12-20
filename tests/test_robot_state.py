@@ -293,3 +293,73 @@ def test_git_never_waits_for_an_ssh_prompt(tmp_path, remote, monkeypatch):
     monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i mykey")  # the user's own setting stays
     backup(repo, "set1", make_workspace(tmp_path / "b", '{"motors": {"a": 1}}'))
     assert set((tmp_path / "seen").read_text().split("\n")) == {"ssh=ssh -i mykey", ""}
+
+
+# --- restore does not overwrite another calibration; the calibration folder is ELBO_CALIBRATION_DIR ---
+
+
+def test_restore_refuses_to_replace_another_follower_calibration(tmp_path, remote, capsys):
+    bare, repo = remote
+    backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {"x": 1}}'))
+    b_ws = make_workspace(tmp_path / "b", '{"motors": {"x": 2}}')  # calibrated here since, from a terminal
+    mine = calibration_identity(b_ws / "calibration/elbo_tool/elbo.json")["id"]
+    theirs = calibration_identity(tmp_path / "a/calibration/elbo_tool/elbo.json")["id"]
+    with pytest.raises(SystemExit) as stop:
+        restore(repo, "set1", b_ws)
+    assert mine in str(stop.value) and theirs in str(stop.value) and "--force" in str(stop.value)
+    assert (b_ws / "calibration/elbo_tool/elbo.json").read_text() == '{"motors": {"x": 2}}'
+    restore(repo, "set1", b_ws, force=True)
+    assert (b_ws / "calibration/elbo_tool/elbo.json").read_text() == '{"motors": {"x": 1}}'
+
+
+def test_restore_over_the_same_calibration_needs_no_force(tmp_path, remote):
+    bare, repo = remote
+    backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {"x": 1}}'))
+    b_ws = make_workspace(tmp_path / "b", '{"motors": {"x": 1}}')
+    restore(repo, "set1", b_ws)
+
+
+def test_restore_refuses_over_a_damaged_follower_calibration_unless_forced(tmp_path, remote):
+    bare, repo = remote
+    backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {"x": 1}}'))
+    b_ws = make_workspace(tmp_path / "b", '{"mot')
+    with pytest.raises(SystemExit, match="unreadable"):
+        restore(repo, "set1", b_ws)
+
+
+def test_backup_and_restore_use_the_calibration_folder_they_are_given(tmp_path, remote):
+    bare, repo = remote
+    elsewhere = make_workspace(tmp_path / "elsewhere", '{"motors": {"x": 1}}') / "calibration"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    backup(repo, "set1", workspace, elsewhere)
+    assert (repo / "sets/set1/elbo_lerobot/calibration/elbo_tool/elbo.json").read_text() == '{"motors": {"x": 1}}'
+    target = tmp_path / "target_calibration"
+    restore(repo, "set1", workspace, target)
+    assert (target / "elbo_tool/elbo.json").read_text() == '{"motors": {"x": 1}}' and not (workspace / "calibration").exists()
+
+
+def run_script(tmp_path, *args, calibration):
+    env = {**os.environ, "ELBO_SET": "set1", "ELBO_CALIBRATION_REPO": str(tmp_path / "elbo_calibration"),
+           "PIXI_PROJECT_ROOT": str(tmp_path / "b"), "ELBO_CALIBRATION_DIR": str(calibration)}
+    script = Path(__file__).parent.parent / "scripts/backup_calibration.py"
+    return subprocess.run([sys.executable, str(script), *args], env=env, capture_output=True, text=True)
+
+
+def test_the_command_line_restore_takes_force_and_the_calibration_folder(tmp_path, remote):
+    bare, repo = remote
+    backup(repo, "set1", make_workspace(tmp_path / "a", '{"motors": {"x": 1}}'))
+    calibration = make_workspace(tmp_path / "b", '{"motors": {"x": 2}}') / "calibration"
+    refused = run_script(tmp_path, "restore", calibration=calibration)
+    assert refused.returncode != 0 and "--force" in refused.stderr
+    assert run_script(tmp_path, "restore", "--forse", calibration=calibration).returncode != 0
+    assert (calibration / "elbo_tool/elbo.json").read_text() == '{"motors": {"x": 2}}'
+    forced = run_script(tmp_path, "restore", "--force", calibration=calibration)
+    assert forced.returncode == 0, forced.stderr
+    assert (calibration / "elbo_tool/elbo.json").read_text() == '{"motors": {"x": 1}}'
+
+
+def test_the_restore_task_passes_force_on():
+    import tomllib
+    task = tomllib.loads((Path(__file__).parent.parent / "pixi.toml").read_text())["feature"]["arm"]["tasks"]["restore-calibration"]
+    assert task["args"] == [{"arg": "force", "default": ""}] and task["cmd"].endswith("restore {{ force }}")

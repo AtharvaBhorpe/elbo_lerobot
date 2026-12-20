@@ -90,11 +90,36 @@ def hub_calibration(name: str) -> str | None:
         return None
 
 
+def local_calibration(root: Path) -> str | None:
+    """The follower calibration id in a local dataset's stamp; None without a stamp. A stamp that cannot be read is its text."""
+    try:
+        return json.loads((root / STAMP).read_text())["follower"]
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return "unreadable"
+
+
 def free(name: str, root: Path = DATASETS) -> None:
-    """Delete the local copy, but only once the Hub holds as many episodes."""
+    """Delete the local copy, but only once the Hub holds as many episodes and the same calibration stamp.
+
+    A recording that LeRobot uploaded but that ended with an error (e.g. a second Stop) has its stamp only here. A stamp the
+    Hub lacks is uploaded first and then checked; a different stamp on the Hub is never overwritten.
+    """
     check_name(name)
     if not is_pushed(name, root):
         raise RuntimeError(f"{name} is not fully on Hugging Face; nothing was deleted")
+    if (local := local_calibration(root / name)) is not None:
+        remote, failure = hub_calibration(name), ""
+        if remote is None:
+            try:
+                upload_stamp(name, root)
+            except Exception as error:
+                failure = f" (the upload failed: {error})"
+            remote = hub_calibration(name)
+        if remote != local:
+            found = f"the Hub has calibration {remote}, this copy {local}" if remote else f"this copy has calibration {local}, the Hub none"
+            raise RuntimeError(f"The calibration stamp of {name} is not on Hugging Face yet; nothing was deleted: {found}{failure}.")
     shutil.rmtree(root / name)
 
 

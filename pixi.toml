@@ -79,11 +79,11 @@ description = "Calibrate the follower; the result is stored in calibration/elbo_
 
 [feature.arm.tasks.calibrate-leader]
 cmd = """pixi run -e calibrate python -m elbo_description.calibrate --port $ELBO_LEADER_PORT --robot-id leader --calibration-dir $ELBO_CALIBRATION_DIR/elbo_tool \
-  && python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT calibration/elbo_tool/leader.json $ELBO_CALIBRATION_DIR/elbo_tool/elbo.json calibration/leader.json"""
+  && python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT $ELBO_CALIBRATION_DIR/elbo_tool/leader.json $ELBO_CALIBRATION_DIR/elbo_tool/elbo.json $ELBO_CALIBRATION_DIR/leader.json"""
 description = "Calibrate the leader, then align it to the follower (calibrate the follower first)"
 
 [feature.arm.tasks.align-leader]
-cmd = "python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT calibration/elbo_tool/leader.json $ELBO_CALIBRATION_DIR/elbo_tool/elbo.json calibration/leader.json"
+cmd = "python scripts/elbo_calibration.py leader $ELBO_LEADER_PORT $ELBO_CALIBRATION_DIR/elbo_tool/leader.json $ELBO_CALIBRATION_DIR/elbo_tool/elbo.json $ELBO_CALIBRATION_DIR/leader.json"
 description = "Re-align the leader after the follower was calibrated again (stop teleoperate first)"
 
 # The follower's LeRobot calibration is copied fresh from the calibrator's record on each run.
@@ -95,8 +95,9 @@ cmd = "python scripts/backup_calibration.py backup"
 description = "Copy calibration and local.env to the private calibration repository and push (needs ELBO_SET)"
 
 [feature.arm.tasks.restore-calibration]
-cmd = "python scripts/backup_calibration.py restore"
-description = "Copy this set's calibration from the private calibration repository; keeps an existing local.env (needs ELBO_SET)"
+args = [{ arg = "force", default = "" }]
+cmd = "python scripts/backup_calibration.py restore {{ force }}"
+description = "Copy this set's calibration from the private calibration repository; keeps an existing local.env and refuses to replace another follower calibration unless given --force (needs ELBO_SET)"
 
 # The wrist camera drops to ~15 fps under auto exposure unless dynamic frame rate is off; the setting
 # resets on replug. v4l2-ctl comes from the system (v4l-utils).
@@ -146,7 +147,7 @@ depends-on = ["_follower-calibration", "_camera-setup"]
 cmd = """lerobot-teleoperate \
   --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
   "--robot.cameras=$ELBO_CAMERAS" \
-  --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=calibration"""
+  --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=$ELBO_CALIBRATION_DIR"""
 description = "Leader drives follower. Put both arms in the same pose first: the follower moves to the leader at once"
 
 [feature.arm.tasks.teleoperate-cameras]
@@ -154,7 +155,7 @@ depends-on = ["_follower-calibration", "_camera-setup"]
 cmd = """lerobot-teleoperate \
   --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
   "--robot.cameras=$ELBO_CAMERAS" \
-  --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=calibration \
+  --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=$ELBO_CALIBRATION_DIR \
   --display_data=true"""
 description = "Teleoperate with the camera, also shown in the Rerun viewer"
 
@@ -175,7 +176,7 @@ depends-on = ["_follower-calibration", "_camera-setup"]
 cmd = """lerobot-record \
   --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
   "--robot.cameras=$ELBO_CAMERAS" \
-  --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=calibration \
+  --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=$ELBO_CALIBRATION_DIR \
   --display_data={{ display }} \
   --dataset.repo_id=$HF_USER/{{ name }} --dataset.root=datasets/{{ name }} \
   --dataset.single_task='{{ task }}' --dataset.num_episodes={{ episodes }} --resume={{ resume }} \
