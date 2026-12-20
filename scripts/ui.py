@@ -513,6 +513,7 @@ class Pipeline:
         self.say(f"$ {' '.join(argv)}")
         self.replaying = (values.get("name"), values.get("episode"))  # for play_recorded
         self.record_before = record_id(CALIBRATES[stage]) if stage in CALIBRATES else None
+        execed, exec_done = os.pipe()  # close-on-exec: the child's copy closes when it execs or exits
         self.pid, self.terminal = pty.fork()
         if self.pid == 0:  # the child: it becomes the stage or exits, never goes on as a copy of this server
             try:
@@ -521,6 +522,10 @@ class Pipeline:
                 os.write(2, f"{argv[0]} did not start: {error}\n".encode())
             finally:
                 os._exit(127)
+        os.close(exec_done)
+        # Stop may signal the stage once it counts as running: before its exec a Ctrl-C would be lost in this copy of Python
+        os.read(execed, 1)
+        os.close(execed)
         os.set_blocking(self.terminal, False)  # see to_stage and read_output
         self.stop_steps, self.signalled_at = 0, 0.0
         self.started, self.stopping, self.stage = time.time(), False, stage

@@ -869,6 +869,20 @@ def test_stop_escalates_from_ctrl_c_to_sigterm_to_sigkill(pipeline, quick_escala
     assert pipeline.wait_for_log("train ended with exit code -9")
 
 
+def test_a_stage_counts_as_running_only_once_its_program_runs(pipeline, ui, monkeypatch):
+    execvp = os.execvp
+
+    def slow_exec(file, args):  # the forked copy of the server still has Python's Ctrl-C handler, which only sets a flag
+        signal.signal(signal.SIGINT, lambda number, frame: None)
+        time.sleep(0.3)
+        execvp(file, args)
+
+    monkeypatch.setattr(ui.os, "execvp", slow_exec)
+    pipeline.run_fake("train", child=["sleep", "10"])
+    assert pipeline.call("stop", {}) == {"message": "Interrupted train"}  # a Ctrl-C before the exec would be lost
+    pipeline.wait_idle(timeout=3)
+
+
 def test_stop_while_recording_finishes_then_escalates(pipeline, datasets, quick_escalation):
     pipeline.run_fake("record", child=["sh", "-c", TRAPS], values={"name": "cube"})
     assert pipeline.wait_for_log("trap set")
