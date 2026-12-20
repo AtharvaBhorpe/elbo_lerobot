@@ -185,8 +185,9 @@ depends-on = ["_follower-calibration", "_camera-setup"]
 cmd = """lerobot-replay \
   --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
   "--robot.cameras=$ELBO_CAMERAS" \
+  --robot.disable_torque_on_disconnect=false \
   --dataset.repo_id=$HF_USER/{{ name }} --dataset.root=datasets/{{ name }} --dataset.episode={{ episode }}"""
-description = "Replay one recorded episode on the follower; the dataset is pulled from Hugging Face if it is not here"
+description = "Replay one recorded episode on the follower; the dataset is pulled from Hugging Face if it is not here. The follower then holds its last pose"
 
 # One task per policy type; checkpoints land in outputs/train/<policy>_<name>. Batch sizes are the ones
 # that fit the RTX 5060 (8 GB) in so_arm_lerobot: act 8 (~4h for 50k steps), diffusion 8 at 240x320, smolvla 16.
@@ -232,7 +233,7 @@ description = "Serve a trained policy to the robot computer's rollout (args: nam
 # button, with `server`, the laptop's Tailscale address. Diffusion cannot run that way (refused by the Foxglove server).
 # However the rollout ends (finished, stopped, the laptop or the network gone), the follower is left holding where it is:
 # torque on, no move back to the start. The Foxglove server then reads its torque and shows "holding" while a motor is on
-# (scripts/ui.py); it goes slack only when a person supports it and presses Stop. A rollout that never switched the
+# (scripts/ui.py); it goes slack only when a person supports it and presses Release. A rollout that never switched the
 # follower on (no policy server) leaves it as it was. A policy moves a joint at most 5 degrees (gripper: 5 % of travel)
 # per step, whatever it asks for.
 # SmolVLA reads the task text: pass the instruction the dataset was recorded with.

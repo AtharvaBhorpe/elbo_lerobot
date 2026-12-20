@@ -159,7 +159,7 @@ It installs a systemd user unit that runs `pixi run -e robot ui`. While idle the
 - **Update:** `pixi run -e robot update` stops the server, pulls this repository (`git pull --ff-only`), installs the `robot` and `calibrate` environments, and starts the server again. If the pull or an install fails, the server still starts again with the code that is there, and the task ends with an error. It also ends with an error if the server does not start.
 - **Log:** `journalctl --user -u elbo-ui -f`
 - **Lingering:** a user service only starts at boot if the user is allowed to linger. Check with `loginctl show-user $USER -p Linger`; it must read `Linger=yes`. If it reads `no`, an administrator runs `sudo loginctl enable-linger $USER`.
-- **Stopping the service during a rollout** (`systemctl --user stop elbo-ui`, and so `update`) leaves the follower powered and holding. Start the server again, then press Stop with the arm supported.
+- **Stopping the service during a rollout** (`systemctl --user stop elbo-ui`, and so `update`) leaves the follower powered and holding. Start the server again, then support the arm and press Release.
 
 ## 3. Teleoperate
 
@@ -197,7 +197,7 @@ pixi run -e desk serve-policy cube_to_bin act
 - **Train** reads the dataset from Hugging Face; checkpoints go to `outputs/train/<policy>_<name>`. It also takes `diffusion` and `smolvla`. `pixi run -e desk train-dashboard` shows the training curves.
 - **Roll out through the policy server.** `serve-policy <name> [policy] [checkpoint]` (policy `act` or `smolvla`, checkpoint `last` by default) listens on the laptop's Tailscale address and prints a request. Paste it beside the Rollout button in Foxglove. The robot computer runs the control loop and asks the laptop for actions. SmolVLA needs the task text: the instruction the dataset was recorded with. Diffusion cannot be rolled out through the policy server. A policy can move a joint at most 5 degrees per step, whatever it asks for.
 > [!WARNING]
-> After a rollout the follower holds. However a rollout ends (it finished, someone pressed Stop, the laptop or the network was lost), the follower keeps its motors on and holds its position, and the status shows `holding`. Nothing else starts until a person supports the arm and presses Stop; that is the only thing that makes the follower slack. If the server starts and finds the follower powered, it starts in `holding`. A rollout that never switched the follower on (no policy server answered) leaves it as it was. Support the arm before pressing Stop.
+> After a rollout the follower holds. However a rollout ends (it finished, someone pressed Stop, the laptop or the network was lost), the follower keeps its motors on and holds its position, and the status shows `holding`. Nothing else starts until a person supports the arm and presses Release; that is the only thing that makes the follower slack. Stop never does. If the server starts and finds the follower powered, it starts in `holding`. A rollout that never switched the follower on (no policy server answered) leaves it as it was. Support the arm before pressing Release.
 
 - `pixi run -e robot replay cube_to_bin 0` replays one recorded episode on the follower.
 

@@ -215,7 +215,7 @@
       "layout": "vertical",
       "timeoutSeconds": 10,
       "buttonText": "Teleoperate",
-      "buttonTooltip": "Leader drives follower. Put both arms in the same pose first",
+      "buttonTooltip": "Leader drives follower. Put both arms in the same pose first. When teleoperation ends (Stop) the follower goes slack, so support it",
       "buttonColor": "#2e7d32"
     },
     "CallService!next": {
@@ -245,8 +245,18 @@
       "layout": "vertical",
       "timeoutSeconds": 10,
       "buttonText": "Stop",
-      "buttonTooltip": "Stop ends the running stage. During or after a rollout the follower keeps holding its position; a Stop while the status is holding lets it go slack, so support the arm first",
+      "buttonTooltip": "Stop ends the running stage; press it again after 2 seconds to end it harder (SIGTERM, then kill). It never lets the follower go: after a rollout or replay the follower keeps holding its position until you press Release",
       "buttonColor": "#c62828"
+    },
+    "CallService!release": {
+      "serviceName": "/pipeline/release",
+      "requestPayload": "{}",
+      "editingMode": false,
+      "layout": "vertical",
+      "timeoutSeconds": 10,
+      "buttonText": "Release",
+      "buttonTooltip": "Support the follower first, then press. It lets the follower go slack. Only while the status is holding",
+      "buttonColor": "#ef6c00"
     },
     "CallService!record": {
       "serviceName": "/pipeline/record",
@@ -255,7 +265,7 @@
       "layout": "horizontal",
       "timeoutSeconds": 10,
       "buttonText": "Record",
-      "buttonTooltip": "Record episodes into datasets/<name> and upload them to your Hugging Face account; an existing dataset is continued",
+      "buttonTooltip": "Record episodes into datasets/<name> and upload them to your Hugging Face account; an existing dataset is continued. When the recording ends (all episodes done, or Stop) the follower goes slack, so support it",
       "buttonColor": "#2e7d32"
     },
     "CallService!replay": {
@@ -265,7 +275,7 @@
       "layout": "horizontal",
       "timeoutSeconds": 10,
       "buttonText": "Replay",
-      "buttonTooltip": "Play one recorded episode back on the follower; the dataset is downloaded from Hugging Face if it is not on this computer",
+      "buttonTooltip": "Play one recorded episode back on the follower; the dataset is downloaded from Hugging Face if it is not on this computer. When the replay ends the follower holds its last pose; support it, then press Release",
       "buttonColor": "#2e7d32"
     },
     "CallService!train": {
@@ -285,7 +295,7 @@
       "layout": "horizontal",
       "timeoutSeconds": 10,
       "buttonText": "Rollout",
-      "buttonTooltip": "Run the trained policy on the follower for <duration> seconds. First run serve-policy on the laptop and paste the request it prints here (it holds the server). When the rollout ends the follower holds its position; support it, then press Stop",
+      "buttonTooltip": "Run the trained policy on the follower for <duration> seconds. First run serve-policy on the laptop and paste the request it prints here (it holds the server). When the rollout ends the follower holds its position; support it, then press Release",
       "buttonColor": "#2e7d32"
     },
     "CallService!calibrate-follower": {
@@ -451,8 +461,13 @@
           "second": {
             "direction": "row",
             "first": "CallService!redo",
-            "second": "CallService!stop",
-            "splitPercentage": 50
+            "second": {
+              "direction": "row",
+              "first": "CallService!stop",
+              "second": "CallService!release",
+              "splitPercentage": 50
+            },
+            "splitPercentage": 34
           },
           "splitPercentage": 50
         },

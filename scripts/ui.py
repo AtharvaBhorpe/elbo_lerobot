@@ -5,11 +5,12 @@ A button in the Foxglove layout calls a service here, which runs the same pixi t
 
   /pipeline/teleoperate  /pipeline/record  /pipeline/replay  /pipeline/train  /pipeline/rollout
   /pipeline/calibrate-follower  /pipeline/calibrate-leader  /pipeline/align-leader  /pipeline/answer
-  /pipeline/next_episode  /pipeline/redo_episode  /pipeline/stop
+  /pipeline/next_episode  /pipeline/redo_episode  /pipeline/stop  /pipeline/release
 
 The stage's output goes to /pipeline/log, its state to /pipeline/status, training numbers to /train/metrics.
-However a rollout ends (finished, stopped, or the laptop that serves the policy went away), the follower holds its
-position while a motor is on; nothing starts until a person supports it and presses Stop, which makes it slack.
+After every stage that used the arms, and whenever the idle view opens the follower's bus, the follower's torque is read
+(nothing is written). While a motor is on the status is "holding": nothing starts until a person supports the arm and
+presses Release, the one action that makes the follower slack. Stop never does: it only ends the running stage.
 
 Usage: pixi run ui
 """
@@ -52,11 +53,17 @@ NEEDS_ACCOUNT = {"record", "replay", "rollout", "train"}  # stages whose task na
 PREPARED = {"record", "replay", "rollout"}  # stages that look at a dataset before they start (see Pipeline.prepare)
 UPLOAD_TIMEOUT = 60  # seconds the upload of a calibration stamp may take
 PROMPT_WAIT = 0.3  # seconds of silence after which an unfinished line (a question from `input()`) is shown
-# The follower goes slack only when Stop is pressed while the status is "holding". After every rollout its torque is read.
-HOLDING = "The rollout ended on its own. The follower is holding its position. Support it, then press Stop."
-FINISHED = "The rollout finished. The follower is holding its position. Support it, then press Stop."
-STOPPED = "Rollout stopped. The follower is holding its position. Support it, then press Stop again."
-MOTORS_ON = "The follower's motors are on. It is holding its position. Support it, then press Stop."
+# The follower goes slack only when Release is pressed while the status is "holding" and no stage runs.
+HOLDING = "The rollout ended on its own. The follower is holding its position. Support it, then press Release."
+FINISHED = "The rollout finished. The follower is holding its position. Support it, then press Release."
+STOPPED = "Rollout stopped. The follower is holding its position. Support it, then press Release."
+MOTORS_ON = "The follower's motors are on. It is holding its position. Support it, then press Release."
+MOTORS_ENDED = "{stage} ended and the follower's motors are still on. It is holding its position. Support it, then press Release."
+UNREAD_ENDED = ("{stage} ended and the follower's torque could not be read. It is counted as holding its position. "
+                "Support it, then press Release.")
+HOLD_STOP = "The follower is holding its position. Support it, then press Release."
+STOPPING = "Stopping. The follower will hold its position. Support it, then press Release."
+NOT_HOLDING = "The follower is not holding."
 TASK_TEXT = re.compile(r"[A-Za-z0-9 .,_-]{0,200}")  # the instruction goes between quotes in a shell command
 NUMBERS = {"episodes": (1, 1000, True), "episode": (0, 100000, True), "duration": (1, 3600, False), "steps": (1, 1000000, True)}  # low, high, whole
 SERVER = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")  # a Tailscale address or host name: it reaches the rollout's shell command
@@ -152,6 +159,11 @@ def command(stage: str, values: dict) -> list[str]:
     return ["pixi", "run", "-e", environment, stage, *(str(value).lower() if isinstance(value, bool) else str(value) for value in values.values())]
 
 
+def torque_on(bus) -> bool:
+    """Whether any motor on an open bus has its torque on: one read, nothing written. Raises when it cannot be read."""
+    return any(bus.sync_read("Torque_Enable", normalize=False, num_retry=2).values())
+
+
 def metrics(line: str) -> dict | None:
     """The numbers of a lerobot-train progress line, e.g. `step:2K smpl:16K ... loss:0.412 lr:1.0e-05`."""
     if "loss:" not in line:
@@ -183,7 +195,8 @@ class Pipeline:
         self.network_refusal = ""
         self.version = versions(Path(__file__).parents[1])
         self.pushed: dict[str, bool] = {}  # dataset name: is it fully on Hugging Face; the status reads this, it never asks the network
-        self.holding = self.follower_torque_on(unreadable=False)  # a restart must not hide a powered follower; an unreadable one is not held
+        # A restart must not hide a powered follower. One that cannot be read now is unknown, not slack: the idle view reads it when it opens it.
+        self.holding = bool(self.follower_torque_on())
         if self.holding:
             self.say(MOTORS_ON, LogLevel.Warning)
         self.refresh_pushed()
@@ -209,7 +222,7 @@ class Pipeline:
                 with self.start_lock:  # two laptops pressing at once: one gets in, the other is refused
                     self.check_not_backing_up()
                     if self.holding:
-                        raise RuntimeError("The follower is holding its position. Support it, then press Stop.")
+                        raise RuntimeError(HOLD_STOP)
                     if self.stage:
                         raise RuntimeError(f"{self.stage} is running. Press Stop first.")
                     if self.pending:
@@ -239,21 +252,29 @@ class Pipeline:
             return reply("Sent")
 
         def stop(request) -> bytes:
+            """End the running stage. It never writes to a motor: a held follower stays held until Release."""
             self.check_not_backing_up()
-            if self.holding and not self.stage:
-                # The one service that does serial I/O on the server's thread: bounded by the bus timeout and release()'s retries.
-                self.release()  # raises, with the reason, when the follower could not be released
-                return reply("Released the follower")
-            if not self.stage:
+            stage = self.stage
+            if self.holding and not stage:
+                return reply(HOLD_STOP)
+            if not stage:
                 raise RuntimeError("Nothing is running.")
-            if self.stage == "record" and not self.stopping:  # "q" lets LeRobot save the episode and finish the dataset
+            if stage == "record" and not self.stopping:  # "q" lets LeRobot save the episode and finish the dataset
                 self.stopping = True
                 self.to_stage(b"q")
                 return reply("Finishing the recording. Press Stop again to interrupt it.")
             self.interrupt()
-            return reply(STOPPED if self.stage == "rollout" else f"Interrupted {self.stage}")
+            return reply(STOPPING if stage in ("rollout", "replay") else f"Interrupted {stage}")
 
-        return {**{stage: start(stage) for stage in STAGES}, **{name: key(name) for name in RECORD_KEYS}, "answer": answer, "stop": stop}
+        def release(request) -> bytes:
+            """Let the follower go slack: only while it is holding and no stage runs. The person supports it first."""
+            self.check_not_backing_up()
+            # The one service that does serial I/O on the server's thread: bounded by the bus timeout and release()'s retries.
+            self.release()  # raises, with the reason, when the follower is not holding or could not be released
+            return reply("Released the follower")
+
+        return {**{stage: start(stage) for stage in STAGES}, **{name: key(name) for name in RECORD_KEYS},
+                "answer": answer, "stop": stop, "release": release}
 
     def check_not_backing_up(self) -> None:
         """Refuse while the pipeline is neither idle nor running a stage: a backup, a download or an upload is going on."""
@@ -407,17 +428,15 @@ class Pipeline:
             os.close(self.terminal)
             self.terminal = self.pid = None
             self.backing_up = stage in CALIBRATES and not code
-            if stage == "rollout":
-                self.holding = True  # the rollout leaves the follower's torque on; until the read below finds it off
             stopped = self.stopping
         self.say(f"{stage} ended" + (f" with exit code {os.waitstatus_to_exitcode(code)}" if code else ""),
                  LogLevel.Error if code else LogLevel.Info)
         try:
-            if stage == "rollout":
-                self.holding = self.follower_torque_on(unreadable=True)  # off everywhere: it never switched on (no policy server)
-                if self.holding:
-                    self.say(STOPPED if stopped else HOLDING if code else FINISHED, LogLevel.Warning)
-            if stage in CALIBRATES and not code:
+            if STAGES[stage]:
+                self.check_hold(stage, code, stopped)
+            if stage == "calibrate-follower" and not code:
+                self.say("Now press Align leader, so the leader fits the new follower calibration.")
+            if stage in CALIBRATES and not code:  # last, so the status's last line says whether the backup worked
                 self.back_up(CALIBRATES[stage])
             if stage == "record":  # a recording whose upload failed still carries its calibration
                 self.stamp(self.replaying[0], upload=not code)
@@ -485,43 +504,80 @@ class Pipeline:
             for _, player in players.values():
                 player.kill()
 
-    def follower_torque_on(self, unreadable: bool) -> bool:
-        """Whether a follower motor has its torque on: one read, nothing written. `unreadable` is the answer when it cannot be read."""
+    def check_hold(self, stage: str, code: int, stopped: bool) -> None:
+        """After a stage that used the arms: one read of the follower's torque. Any motor on, or no answer: it holds until Release.
+
+        LeRobot switches the torque on in connect(); a stage that dies before its disconnect() (killed, the leader's cable lost,
+        configure() failing midway) leaves it on, and a rollout or replay leaves it on by design.
+        """
+        on = self.follower_torque_on()
+        if on is False:  # off everywhere: the stage switched it off, or never on (e.g. no policy server)
+            return
+        self.holding = True
+        if stage == "rollout":
+            self.say(STOPPED if stopped else HOLDING if code else FINISHED, LogLevel.Warning)
+        else:
+            self.say((MOTORS_ENDED if on else UNREAD_ENDED).format(stage=stage), LogLevel.Warning)
+
+    def follower_torque_on(self) -> bool | None:
+        """Whether a follower motor has its torque on: one read, nothing written. None when it cannot be read."""
         bus = elbo_bus(ARMS["follower"][0], {})
         try:
             bus.connect(handshake=False)
-            return any(bus.sync_read("Torque_Enable", normalize=False, num_retry=2).values())
+            return torque_on(bus)
         except Exception:
-            return unreadable
+            return None
         finally:
             bus.disconnect(disable_torque=False)
 
     def release(self) -> None:
-        """Switch the follower's torque off, so it goes slack. On failure it raises, the follower keeps holding and Stop can be pressed again."""
+        """Switch the follower's torque off, so it goes slack. Only while holding and no stage runs; on failure it raises and it keeps holding."""
         with self.arms_lock:
+            if not self.holding or self.stage:
+                raise RuntimeError(NOT_HOLDING)
             self.close_arms()  # the idle view lets go of the port; it opens it again on its next frame
             bus = elbo_bus(ARMS["follower"][0], {})
+            step = "connect"
             try:
                 bus.connect(handshake=False)
+                step = "disable"
                 bus.disable_torque(num_retry=5)
             except Exception as error:
-                failure = f"The follower could not be released and is still holding: {error}. Support it and press Stop again."
+                reason = ("its bus could not be opened" if step == "connect"
+                          else "its motors did not answer, so they may have no power")
+                failure = (f"The follower could not be released: {reason} ({error}). It is still counted as holding until it can be read. "
+                           f"Support it and press Release again.")
                 self.say(failure, LogLevel.Error)
                 raise RuntimeError(failure) from error
             finally:
                 bus.disconnect(disable_torque=False)
-        self.holding = False
+            self.holding = False
         self.say("The follower is released.")
 
     # --- the arms by hand, whenever no stage holds them ---
 
     def open_arms(self) -> None:
+        """Open both arms and the camera for the idle view, and read the follower's torque once (nothing is written).
+
+        A follower that cannot be read raises: its state stays as it was until a later opening reads it.
+        """
         for arm, (port, record) in ARMS.items():
             if record.is_file():
                 bus = elbo_bus(port, {})
+                self.buses[arm] = (bus, load_record(record))  # closed by close_arms() if what follows fails
                 bus.connect(handshake=False)
-                self.buses[arm] = (bus, load_record(record))
+                if arm == "follower":
+                    self.note_torque(torque_on(bus))
         self.camera = cv2.VideoCapture(os.environ["ELBO_WRIST_CAM"])
+
+    def note_torque(self, on: bool) -> None:
+        """What the idle view read: a powered follower holds; a slack one counted as holding (its read had failed) is free again."""
+        if on and not self.holding:
+            self.holding = True
+            self.say(MOTORS_ON, LogLevel.Warning)
+        elif not on and self.holding:
+            self.holding = False
+            self.say("The follower's motors are off. It is slack and no longer counted as holding.")
 
     def close_arms(self) -> None:
         with self.arms_lock:
@@ -572,7 +628,12 @@ class Pipeline:
         try:
             while True:
                 if not self.stage and not self.requests.empty():
-                    self.run(*self.requests.get())
+                    stage, values = self.requests.get()
+                    if self.holding:  # the idle view found the follower powered after the start was accepted
+                        self.pending = False
+                        self.say(f"{stage} did not start: {HOLD_STOP}", LogLevel.Warning)
+                    else:
+                        self.run(stage, values)
                 if self.stage and STAGES[self.stage]:
                     time.sleep(0.05)  # the stage has the arms and shows them through the relay
                 else:

@@ -552,10 +552,13 @@ def test_a_download_in_staging_is_not_listed_as_a_dataset(pipeline, ui, monkeypa
 
 # --- rollout with the policy on a laptop, and the follower held when it goes away ---
 
-HOLDING = "The rollout ended on its own. The follower is holding its position. Support it, then press Stop."
-FINISHED = "The rollout finished. The follower is holding its position. Support it, then press Stop."
-STOPPED = "Rollout stopped. The follower is holding its position. Support it, then press Stop again."
-MOTORS_ON = "The follower's motors are on. It is holding its position. Support it, then press Stop."
+HOLDING = "The rollout ended on its own. The follower is holding its position. Support it, then press Release."
+FINISHED = "The rollout finished. The follower is holding its position. Support it, then press Release."
+STOPPED = "Rollout stopped. The follower is holding its position. Support it, then press Release."
+MOTORS_ON = "The follower's motors are on. It is holding its position. Support it, then press Release."
+HOLD_STOP = "The follower is holding its position. Support it, then press Release."
+STOPPING = "Stopping. The follower will hold its position. Support it, then press Release."
+NOT_HOLDING = "The follower is not holding."
 WRITES = {"disable_torque", "enable_torque", "write", "sync_write"}
 
 
@@ -582,11 +585,37 @@ def test_rollout_that_dies_leaves_the_arm_held(pipeline, powered, fake_bus):
     assert pipeline.status_message()["holding"] is True and pipeline.wait_for_log(HOLDING)
 
 
-def test_stop_releases_a_held_arm(pipeline, powered, fake_bus):
+def test_release_releases_a_held_arm(pipeline, powered, fake_bus):
     pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
-    pipeline.call("stop", {})
+    pipeline.call("release", {})
     assert not pipeline.holding and "disable_torque" in fake_bus.calls
     assert pipeline.status_message()["stage"] == "idle" and pipeline.status_message()["holding"] is False
+
+
+def test_stop_while_holding_writes_nothing_and_says_to_press_release(pipeline, powered, fake_bus):
+    pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
+    fake_bus.calls.clear()
+    for _ in range(3):  # a repeat press, or a second laptop's Stop, must not drop the arm
+        assert pipeline.call("stop", {}) == {"message": HOLD_STOP}
+    assert pipeline.holding and not fake_bus.calls
+
+
+def test_release_is_refused_when_the_follower_is_not_holding(pipeline, fake_bus):
+    with pytest.raises(RuntimeError, match=NOT_HOLDING):
+        pipeline.call("release", {})
+    pipeline.run_fake("train", child=["sleep", "5"])
+    pipeline.pipeline.holding = True  # even a held follower is not released while a stage runs
+    try:
+        with pytest.raises(RuntimeError, match=NOT_HOLDING):
+            pipeline.call("release", {})
+    finally:
+        pipeline.pipeline.holding = False
+    assert not set(fake_bus.calls) & WRITES
+
+
+def test_release_is_the_only_caller_of_release():
+    source = (ROOT / "scripts/ui.py").read_text()
+    assert source.count("self.release()") == 1
 
 
 def test_nothing_starts_while_holding(pipeline, powered):
@@ -620,13 +649,17 @@ def test_a_rollout_killed_by_a_signal_holds(pipeline, powered, fake_bus):
     assert pipeline.holding and "disable_torque" not in fake_bus.calls and pipeline.wait_for_log(HOLDING)
 
 
-def test_stop_during_a_rollout_holds_and_a_second_stop_releases(pipeline, powered, fake_bus):
-    pipeline.run_fake("rollout", child=["sh", "-c", "trap 'exit 0' INT; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
+@pytest.mark.parametrize("stage", ["rollout", "replay"])
+def test_stop_during_a_rollout_or_replay_holds_and_only_release_lets_go(pipeline, powered, fake_bus, stage):
+    pipeline.run_fake(stage, child=["sh", "-c", "trap 'exit 0' INT; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
     assert pipeline.wait_for_log("trap set")  # Ctrl-C once the trap is set (the logged command line does not contain these words)
-    assert pipeline.call("stop", {}) == {"message": STOPPED}
+    assert pipeline.call("stop", {}) == {"message": STOPPING}
     pipeline.wait_idle()
-    assert pipeline.holding and "disable_torque" not in fake_bus.calls and pipeline.wait_for_log(STOPPED)
-    pipeline.call("stop", {})
+    assert pipeline.holding and "disable_torque" not in fake_bus.calls
+    assert pipeline.wait_for_log(STOPPED if stage == "rollout" else MOTORS_ENDED.format(stage=stage))
+    assert pipeline.call("stop", {}) == {"message": HOLD_STOP}
+    assert pipeline.holding and "disable_torque" not in fake_bus.calls
+    pipeline.call("release", {})
     assert not pipeline.holding and "disable_torque" in fake_bus.calls
 
 
@@ -639,28 +672,121 @@ def test_the_refusal_while_holding_says_what_to_do(pipeline, powered, monkeypatc
     monkeypatch.setenv("PIXI_ENVIRONMENT_NAME", "default")  # every stage is available
     pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
     for stage, request in (("train", {"name": "x"}), ("rollout", {"name": "x", "server": "laptop"})):
-        with pytest.raises(RuntimeError, match="holding.*Support it, then press Stop"):
+        with pytest.raises(RuntimeError, match="holding.*Support it, then press Release"):
             pipeline.call(stage, request)
     assert pipeline.requests.qsize() == 0 and not pipeline.pending
 
 
-def test_other_stages_that_fail_do_not_hold(pipeline, powered, fake_bus):
+MOTORS_ENDED = "{stage} ended and the follower's motors are still on. It is holding its position. Support it, then press Release."
+
+
+@pytest.mark.parametrize("stage", ["teleoperate", "record", "replay", "calibrate-follower", "align-leader"])
+@pytest.mark.parametrize("child", [["true"], ["false"], ["sh", "-c", "kill -9 $$"]])
+def test_a_stage_that_leaves_the_follower_powered_holds(pipeline, powered, fake_bus, datasets, stage, child):
+    """A stage that died before LeRobot switched the torque off (killed, the leader's cable lost, configure() failing midway)."""
+    pipeline.run_fake(stage, child=child, values={"name": "cube"}); pipeline.wait_idle()
+    assert pipeline.holding and pipeline.status_message()["stage"] == "holding"
+    assert pipeline.wait_for_log(MOTORS_ENDED.format(stage=stage)) and not set(fake_bus.calls) & WRITES
+    with pytest.raises(RuntimeError, match="press Release"):
+        pipeline.call("teleoperate", {})
+
+
+@pytest.mark.parametrize("stage", ["teleoperate", "record", "replay"])
+def test_a_stage_that_leaves_the_follower_slack_goes_idle(pipeline, fake_bus, datasets, stage):
+    pipeline.run_fake(stage, child=["false"], values={"name": "cube"}); pipeline.wait_idle()
+    assert not pipeline.holding and pipeline.status_message()["stage"] == "idle"
+    assert ("sync_read", ("Torque_Enable",)) in [(name, args) for name, args, _ in fake_bus.call_args] and not set(fake_bus.calls) & WRITES
+
+
+def test_a_stage_whose_follower_cannot_be_read_afterwards_holds(pipeline, fake_bus):
+    fake_bus.failures["sync_read"] = ConnectionError("Failed to sync read 'Torque_Enable'")
     pipeline.run_fake("teleoperate", child=["false"]); pipeline.wait_idle()
-    assert not pipeline.holding and "disable_torque" not in fake_bus.calls
+    assert pipeline.holding and pipeline.wait_for_log("teleoperate ended and the follower's torque could not be read")
 
 
-def test_a_release_that_fails_keeps_holding_and_stop_can_be_pressed_again(pipeline, powered, fake_bus, monkeypatch):
+def test_a_stage_without_the_arms_does_not_look_at_the_follower(pipeline, powered, fake_bus):
+    pipeline.run_fake("train", child=["false"]); pipeline.wait_idle()
+    assert not pipeline.holding and not fake_bus.calls
+
+
+def test_the_idle_view_reads_the_torque_when_it_opens_the_follower(pipeline, fake_bus):
+    pipeline.show_arms()
+    assert not pipeline.holding and ("sync_read", ("Torque_Enable",)) in [(name, args) for name, args, _ in fake_bus.call_args]
+    fake_bus.torque = 1  # e.g. a stage outside the server left it powered
+    pipeline.show_arms()  # the bus is open already: not read again
+    assert not pipeline.holding
+    pipeline.close_arms()
+    pipeline.show_arms()
+    assert pipeline.holding and pipeline.last_line == MOTORS_ON and not set(fake_bus.calls) & WRITES
+
+
+def test_a_follower_unreadable_at_start_is_read_when_the_idle_view_opens_it(unreadable_at_start, pipeline, fake_bus):
+    assert not pipeline.holding
+    with pytest.raises(ConnectionError):
+        pipeline.show_arms()  # still unreadable: unknown, nothing changes
+    assert not pipeline.holding
+    del fake_bus.failures["sync_read"]
+    fake_bus.torque = 1
+    pipeline.close_arms()
+    pipeline.show_arms()
+    assert pipeline.holding and pipeline.last_line == MOTORS_ON and not set(fake_bus.calls) & WRITES
+
+
+def test_a_follower_counted_as_holding_is_freed_when_the_idle_view_reads_it_slack(pipeline, fake_bus):
+    fake_bus.failures["sync_read"] = ConnectionError("no answer")
+    pipeline.run_fake("teleoperate", child=["false"]); pipeline.wait_idle()
+    assert pipeline.holding
+    del fake_bus.failures["sync_read"]
+    pipeline.show_arms()
+    assert not pipeline.holding and pipeline.wait_for_log("The follower's motors are off") and not set(fake_bus.calls) & WRITES
+
+
+def test_a_start_queued_before_the_follower_was_found_powered_does_not_run(pipeline, powered, fake_bus, monkeypatch):
+    pipeline.call("teleoperate", {})
+    pipeline.pipeline.holding = True  # the idle view found the follower powered after the start was accepted
+    monkeypatch.setattr(pipeline.pipeline, "publish_status", lambda: None)
+    real = pipeline.requests
+    monkeypatch.setattr(pipeline.pipeline, "requests", OneTurn(real))
+    pipeline.loop()
+    assert pipeline.stage is None and not pipeline.pending and pipeline.wait_for_log("teleoperate did not start")
+
+
+class OneTurn:
+    """The real request queue for one turn of the main loop; the next look ends the loop as Ctrl-C would."""
+
+    def __init__(self, real):
+        self.real, self.looks = real, 0
+
+    def empty(self):
+        self.looks += 1
+        if self.looks > 1:
+            raise KeyboardInterrupt
+        return self.real.empty()
+
+    def get(self):
+        return self.real.get()
+
+
+def test_a_release_that_fails_keeps_holding_and_release_can_be_pressed_again(pipeline, powered, fake_bus, monkeypatch):
     pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
     fake_bus.failures["disable_torque"] = ConnectionError("motor ID 3 did not answer")
     say = pipeline.pipeline.say  # another line is logged right after each one: the reply must carry the release's own error
     monkeypatch.setattr(pipeline.pipeline, "say", lambda text, *args, **kwargs: (say(text, *args, **kwargs), setattr(pipeline.pipeline, "last_line", "x")))
-    with pytest.raises(RuntimeError, match="still holding: motor ID 3 did not answer"):
-        pipeline.call("stop", {})
+    with pytest.raises(RuntimeError, match="its motors did not answer.*no power.*motor ID 3 did not answer.*still counted as holding until it can be read"):
+        pipeline.call("release", {})
     assert pipeline.holding and pipeline.status_message()["stage"] == "holding"
     assert pipeline.wait_for_log("motor ID 3 did not answer")
     del fake_bus.failures["disable_torque"]
-    pipeline.call("stop", {})
+    pipeline.call("release", {})
     assert not pipeline.holding
+
+
+def test_a_release_whose_bus_cannot_be_opened_says_so(pipeline, powered, fake_bus):
+    pipeline.run_fake("rollout", child=["false"]); pipeline.wait_idle()
+    fake_bus.failures["connect"] = OSError("could not open port /dev/null")
+    with pytest.raises(RuntimeError, match="its bus could not be opened.*still counted as holding until it can be read"):
+        pipeline.call("release", {})
+    assert pipeline.holding
 
 
 def test_release_takes_the_port_from_the_idle_view_and_writes_only_the_torque(pipeline, powered, fake_bus):
@@ -668,7 +794,7 @@ def test_release_takes_the_port_from_the_idle_view_and_writes_only_the_torque(pi
     fake_bus.calls.clear(); fake_bus.call_args.clear()
     pipeline.show_arms()  # the idle view reads both arms while the follower holds: nothing is written
     assert not set(fake_bus.calls) & WRITES and pipeline.buses
-    pipeline.call("stop", {})
+    pipeline.call("release", {})
     assert pipeline.buses == {}  # the idle view let go of the port first; it opens it again on its next frame
     assert set(fake_bus.calls) & WRITES == {"disable_torque"}
     assert [kwargs for name, _, kwargs in fake_bus.call_args if name == "disconnect"] == [{"disable_torque": False}] * 3
@@ -916,4 +1042,57 @@ def test_private_is_passed_on_as_true_or_false(ui):
 def test_the_stop_button_says_what_stop_does_now():
     panels = json.loads((ROOT / "foxglove/elbo_twin.json").read_text())["configById"]
     tip = panels["CallService!stop"]["buttonTooltip"]
-    assert "holding" in tip and "support" in tip and "switch off" not in tip
+    assert "holding" in tip and "Release" in tip and "switch off" not in tip
+
+
+def layout_panels():
+    return json.loads((ROOT / "foxglove/elbo_twin.json").read_text())["configById"]
+
+
+def test_the_layout_has_a_release_button_next_to_stop():
+    layout = json.loads((ROOT / "foxglove/elbo_twin.json").read_text())
+    panel = layout["configById"]["CallService!release"]
+    assert panel["serviceName"] == "/pipeline/release" and panel["buttonText"] == "Release"
+    assert "Support the follower first" in panel["buttonTooltip"] and "slack" in panel["buttonTooltip"]
+    assert '"CallService!release"' in json.dumps(layout["layout"]) and json.dumps(layout["layout"]).count("CallService!stop") == 1
+
+
+def test_teleoperate_and_record_say_the_follower_goes_slack_when_they_end():
+    panels = layout_panels()
+    assert "slack" in panels["CallService!teleoperate"]["buttonTooltip"]
+    assert "slack" in panels["CallService!record"]["buttonTooltip"] and "episodes" in panels["CallService!record"]["buttonTooltip"]
+    for name in ("replay", "rollout"):
+        assert "press Release" in panels[f"CallService!{name}"]["buttonTooltip"]
+
+
+@pytest.mark.parametrize("path", ["scripts/ui.py", "README.md", "pixi.toml", "foxglove/elbo_twin.json"])
+def test_no_sentence_says_stop_lets_the_follower_go(path):
+    text = (ROOT / path).read_text()
+    for phrase in ("then press Stop", "press Stop again", "presses Stop", "press Stop with the arm supported", "a Stop while the status is holding"):
+        assert phrase not in text, phrase
+
+
+def test_replay_ends_with_the_follower_holding_and_teleoperate_and_record_do_not():
+    assert "--robot.disable_torque_on_disconnect=false" in _task("replay")
+    for name in ("teleoperate", "teleoperate-cameras", "record"):
+        assert "disable_torque_on_disconnect" not in _task(name)
+
+
+def test_the_replay_command_is_one_the_installed_lerobot_accepts(monkeypatch):
+    pytest.importorskip("lerobot_robot_elbo")  # the arm plugin is not in the desk environment
+    import draccus
+    import jinja2
+    import lerobot.scripts.lerobot_replay  # noqa: F401  registers the camera and robot types as the command does
+    from lerobot.scripts.lerobot_replay import ReplayConfig
+
+    line = jinja2.Template(_task("replay")).render({"name": "cube", "episode": "0"}).replace("\\\n", " ")
+    line = line.replace("$ELBO_FOLLOWER_PORT", "/dev/null").replace("$HF_USER", "someone").replace(
+        "$ELBO_CAMERAS", "{wrist: {type: opencv, index_or_path: /dev/null, width: 640, height: 480, fps: 30, fourcc: MJPG}}")
+    program, *args = shlex.split(line)
+    config = draccus.parse(ReplayConfig, args=args)
+    assert program == "lerobot-replay" and config.robot.disable_torque_on_disconnect is False
+
+
+def test_a_successful_follower_calibration_says_to_align_the_leader(pipeline, backups):
+    pipeline.run_fake("calibrate-follower", child=["true"]); pipeline.wait_idle()
+    assert pipeline.wait_for_log("press Align leader")
