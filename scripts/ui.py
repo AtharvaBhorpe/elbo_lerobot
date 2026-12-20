@@ -277,8 +277,8 @@ class Pipeline:
                     self.check_not_backing_up()
                     if self.holding:
                         raise RuntimeError(HOLD_STOP)
-                    if self.stage:
-                        raise RuntimeError(f"{self.stage} is running. Press Stop first.")
+                    if running := self.stage:  # read once: the reader thread may clear it
+                        raise RuntimeError(f"{running} is running. Press Stop first.")
                     if self.pending:
                         raise RuntimeError(f"{self.requested} is starting.")
                     self.pending, self.requested = True, stage
