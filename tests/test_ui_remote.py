@@ -106,6 +106,193 @@ def test_service_unit_runs_the_robot_environment():
     assert "WorkingDirectory=%h/Projects/elbo_lerobot" in unit and "WantedBy=default.target" in unit
 
 
+def unit_settings() -> dict:
+    lines = (ROOT / "deploy/elbo-ui.service").read_text().splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
+
+
+def test_the_service_finds_pixi_for_the_stages_it_starts():
+    assert unit_settings()["Environment"] == "PATH=%h/.pixi/bin:/usr/local/bin:/usr/bin:/bin"
+
+
+def test_stopping_the_service_lets_the_server_end_the_stage_gently(ui):
+    settings = unit_settings()
+    assert settings["KillMode"] == "mixed"  # SIGTERM to pixi, which passes it to the server; never straight to LeRobot
+    assert int(settings["TimeoutStopSec"]) > ui.SHUTDOWN_WAIT + 30
+
+
+def test_a_server_that_cannot_start_is_not_restarted_every_few_seconds(ui):
+    assert ui.CONFIG_EXIT not in (0, 1, 2) and unit_settings()["RestartPreventExitStatus"] == str(ui.CONFIG_EXIT)
+
+
+def test_the_stages_run_the_pixi_that_runs_the_server(ui, monkeypatch):
+    monkeypatch.setenv("PIXI_EXE", "/home/someone/.pixi/bin/pixi")
+    assert ui.command("teleoperate", {})[0] == "/home/someone/.pixi/bin/pixi"
+    monkeypatch.delenv("PIXI_EXE")
+    assert ui.command("teleoperate", {})[0] == "pixi"
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "[::]", "0:0:0:0:0:0:0:0"])
+def test_a_host_that_means_every_address_is_refused(ui, monkeypatch, capsys, host):
+    monkeypatch.setenv("ELBO_UI_HOST", host)
+    with pytest.raises(SystemExit) as stop:
+        ui.ui_host()
+    assert stop.value.code == ui.CONFIG_EXIT and "every address" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host, expected", [("100.64.0.7", "100.64.0.7"), ("", "127.0.0.1"), ("robot.tail1234.ts.net", "robot.tail1234.ts.net")])
+def test_a_specific_host_is_kept(ui, monkeypatch, host, expected):
+    monkeypatch.setenv("ELBO_UI_HOST", host)
+    assert ui.ui_host() == expected
+
+
+def test_no_calibration_exits_with_the_code_the_service_does_not_restart(ui, tmp_path, capsys):
+    with pytest.raises(SystemExit) as stop:
+        ui.require_calibration({"follower": ("p", tmp_path / "none.json")})
+    assert stop.value.code == ui.CONFIG_EXIT and "restore-calibration" in capsys.readouterr().err
+
+
+# --- one bad moment does not end the server ---
+
+
+def test_a_dataset_info_being_rewritten_does_not_end_the_status(pipeline, datasets):
+    make_dataset(datasets, "cube", episodes=4)
+    assert pipeline.status_message()["datasets"]["cube"]["episodes"] == 4
+    for text in ("", '{"total_epis', "[1, 2]", "null"):  # LeRobot rewrites it in place during a recording
+        (datasets / "cube/meta/info.json").write_text(text)
+        assert pipeline.status_message()["datasets"]["cube"]["episodes"] == 4  # the last count that could be read
+
+
+def test_a_follower_record_that_is_not_an_object_does_not_end_the_status(pipeline, tmp_path):
+    for text in ("[1, 2]", "null", '"text"'):
+        (tmp_path / "elbo_tool/elbo.json").write_text(text)
+        assert pipeline.status_message()["calibration"] == {"id": "", "date": None}
+
+
+def test_the_status_cannot_raise(pipeline, ui, monkeypatch):
+    def broken(*args):
+        raise RuntimeError("anything")
+
+    monkeypatch.setattr(ui, "calibration_identity", broken)
+    monkeypatch.setattr(ui.Path, "glob", broken)
+    status = pipeline.status_message()
+    assert status["stage"] == "idle" and status["datasets"] == {} and status["trained"] == []
+
+
+class Looks:
+    """A request queue whose empty() raises `error` on the first `count` looks, then ends the loop as Ctrl-C would."""
+
+    def __init__(self, count, error):
+        self.count, self.error, self.looks = count, error, 0
+
+    def empty(self):
+        self.looks += 1
+        if self.looks > self.count:
+            raise KeyboardInterrupt
+        raise self.error
+
+
+def test_an_error_in_one_turn_of_the_loop_is_logged_once_and_the_loop_goes_on(pipeline, ui, monkeypatch):
+    monkeypatch.setattr(ui, "LOOP_ERROR_PAUSE", 0.01)
+    monkeypatch.setattr(pipeline.pipeline, "publish_status", lambda: None)
+    queue = Looks(5, ValueError("boom"))
+    monkeypatch.setattr(pipeline.pipeline, "requests", queue)
+    pipeline.loop()
+    assert queue.looks == 6 and sum("boom" in line for line in pipeline.lines) == 1
+
+
+def test_a_stage_that_cannot_be_started_frees_the_server(pipeline, ui, monkeypatch):
+    def broken(stage, values):
+        raise OSError("out of ptys")
+
+    monkeypatch.setattr(pipeline.pipeline, "run", broken)
+    monkeypatch.setattr(pipeline.pipeline, "publish_status", lambda: None)
+    pipeline.call("align-leader", {})
+    monkeypatch.setattr(pipeline.pipeline, "requests", OneTurn(pipeline.requests))
+    pipeline.loop()
+    assert not pipeline.pending and pipeline.wait_for_log("align-leader did not start: out of ptys")
+
+
+def test_an_error_handling_one_output_line_does_not_end_the_reader(pipeline, ui, monkeypatch):
+    def broken(line):
+        raise ValueError("bad metric")
+
+    monkeypatch.setattr(ui, "metrics", broken)
+    pipeline.run_fake("train", child=["sh", "-c", "echo step:1 loss:0.5; echo step:2 loss:0.4; echo done"])
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log("done") and pipeline.wait_for_log("train ended") and sum("bad metric" in line for line in pipeline.lines) == 1
+
+
+def test_an_error_after_a_stage_still_frees_the_server(pipeline, monkeypatch, datasets):
+    def broken(name, upload):
+        raise RuntimeError("stamp exploded")
+
+    monkeypatch.setattr(pipeline.pipeline, "stamp", broken)
+    pipeline.run_fake("record", child=["true"], values={"name": "cube"})
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log("stamp exploded") and pipeline.status_message()["stage"] == "idle"
+    pipeline.call("teleoperate", {})
+
+
+# --- stopping the server during a stage ---
+
+
+def test_sigterm_ends_the_server_the_way_ctrl_c_does(ui):
+    with pytest.raises(KeyboardInterrupt):
+        ui.stop_on_sigterm(15, None)
+    source = (ROOT / "scripts/ui.py").read_text()
+    assert "signal.signal(signal.SIGTERM, stop_on_sigterm)" in source
+
+
+def stop_at_once(pipeline, monkeypatch):
+    """The first turn of the main loop ends it as Ctrl-C (or SIGTERM, see stop_on_sigterm) would."""
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pipeline.pipeline, "publish_status", interrupted)
+
+
+def test_a_server_that_stops_interrupts_the_stage_and_waits_for_it(pipeline, monkeypatch):
+    pipeline.run_fake("train", child=["sh", "-c", "trap 'sleep 2.5; exit 0' INT; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
+    assert pipeline.wait_for_log("trap set")
+    stop_at_once(pipeline, monkeypatch)
+    pipeline.loop()
+    assert pipeline.stage is None and pipeline.wait_for_log("train ended")
+
+
+def test_a_server_that_stops_during_a_recording_lets_it_finish(pipeline, monkeypatch, datasets):
+    pipeline.run_fake("record", values={"name": "cube"},
+                      child=["sh", "-c", "stty raw -echo; printf 'ready\\n'; c=$(dd bs=1 count=1 2>/dev/null); printf 'key %s\\n' $c"])
+    assert pipeline.wait_for_log("ready")
+    stop_at_once(pipeline, monkeypatch)
+    pipeline.loop()
+    assert pipeline.stage is None and pipeline.wait_for_log("key q")
+
+
+def test_the_wait_for_the_stage_is_bounded(pipeline, ui, monkeypatch):
+    monkeypatch.setattr(ui, "SHUTDOWN_WAIT", 0.5)
+    pipeline.run_fake("train", child=["sh", "-c", "trap '' INT; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
+    assert pipeline.wait_for_log("trap set")
+    stop_at_once(pipeline, monkeypatch)
+    started = time.monotonic()
+    pipeline.loop()
+    assert time.monotonic() - started < 3 and pipeline.stage == "train"
+
+
+def test_a_running_stage_is_named_in_a_file_update_can_read(pipeline, ui, tmp_path):
+    pipeline.run_fake("train", child=["sleep", "5"])
+    assert (tmp_path / "elbo-ui.stage").read_text() == f"{os.getpid()} train\n"
+    pipeline.call("stop", {})
+    pipeline.wait_idle()
+    assert not (tmp_path / "elbo-ui.stage").exists()
+
+
+def test_the_server_and_update_agree_on_the_stage_file(ui, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+    assert str(ui.stage_file()) == f"/run/user/1000/elbo-ui-{os.getuid()}.stage"
+    assert '"${XDG_RUNTIME_DIR:-/tmp}/elbo-ui-$(id -u).stage"' in _task("update")
+
+
 def _task(name):
     return tomllib.loads((ROOT / "pixi.toml").read_text())["feature"]["arm"]["tasks"][name]["cmd"]
 
@@ -1100,10 +1287,22 @@ def test_the_rollout_button_asks_for_a_server_and_says_where_it_comes_from():
     assert "serve-policy" in panel["buttonTooltip"]
 
 
-def _update_run(tmp_path, start_status):
-    """The `update` task's bash body, with systemctl, git and pixi replaced by stubs that log their calls."""
+def _update_run(tmp_path, start_status, installed_unit=None, stage_pid=None):
+    """The `update` task's bash body, with systemctl, git and pixi replaced by stubs that log their calls.
+
+    `installed_unit`: the text of the unit already installed (None: none). `stage_pid`: a server process named in the stage file.
+    """
     stubs = tmp_path / "bin"
     stubs.mkdir()
+    (tmp_path / "deploy").mkdir()
+    shutil.copy(ROOT / "deploy/elbo-ui.service", tmp_path / "deploy")
+    if installed_unit is not None:
+        (tmp_path / ".config/systemd/user").mkdir(parents=True)
+        (tmp_path / ".config/systemd/user/elbo-ui.service").write_text(installed_unit)
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    if stage_pid is not None:
+        (runtime / f"elbo-ui-{os.getuid()}.stage").write_text(f"{stage_pid} record\n")
     log = tmp_path / "calls"
     for program in ("systemctl", "git", "pixi"):
         code = start_status if program == "systemctl" else "0"
@@ -1114,10 +1313,11 @@ def _update_run(tmp_path, start_status):
             body += "exit 0\n"
         (stubs / program).write_text("#!/bin/sh\n" + body)
         (stubs / program).chmod(0o755)
-    env = {"PATH": f"{stubs}:/usr/bin:/bin", "PIXI_PROJECT_ROOT": str(tmp_path), "HOME": str(tmp_path)}
+    env = {"PATH": f"{stubs}:/usr/bin:/bin", "PIXI_PROJECT_ROOT": str(tmp_path), "HOME": str(tmp_path), "XDG_RUNTIME_DIR": str(runtime)}
     import subprocess
     result = subprocess.run(["bash", "-c", _task("update")], env=env, capture_output=True, text=True)
-    return result.returncode, log.read_text()
+    _update_run.stderr = result.stderr
+    return result.returncode, log.read_text() if log.exists() else ""
 
 
 def test_update_fails_when_the_final_start_fails(tmp_path):
@@ -1128,6 +1328,29 @@ def test_update_fails_when_the_final_start_fails(tmp_path):
 def test_update_succeeds_when_everything_works(tmp_path):
     status, calls = _update_run(tmp_path, start_status=0)
     assert status == 0 and "pixi install -e calibrate" in calls
+
+
+def test_update_installs_a_changed_unit_before_it_starts_the_server(tmp_path):
+    status, calls = _update_run(tmp_path, start_status=0, installed_unit="[Service]\nExecStart=old\n")
+    assert status == 0
+    assert (tmp_path / ".config/systemd/user/elbo-ui.service").read_text() == (ROOT / "deploy/elbo-ui.service").read_text()
+    lines = calls.splitlines()
+    assert lines.index("systemctl --user daemon-reload") < lines.index("systemctl --user start elbo-ui")
+
+
+def test_update_leaves_an_unchanged_unit_alone(tmp_path):
+    status, calls = _update_run(tmp_path, start_status=0, installed_unit=(ROOT / "deploy/elbo-ui.service").read_text())
+    assert status == 0 and "daemon-reload" not in calls
+
+
+def test_update_refuses_while_a_stage_runs(tmp_path):
+    status, calls = _update_run(tmp_path, start_status=0, stage_pid=os.getpid())  # a live process: this test
+    assert status != 0 and calls == "" and "record is running" in _update_run.stderr
+
+
+def test_update_goes_on_when_the_stage_file_names_a_server_that_is_gone(tmp_path):
+    status, calls = _update_run(tmp_path, start_status=0, stage_pid=2 ** 22 + 1)  # above the largest process id
+    assert status == 0 and "systemctl --user stop elbo-ui" in calls
 
 
 def test_private_is_passed_on_as_true_or_false(ui):

@@ -15,6 +15,7 @@ presses Release, the one action that makes the follower slack. Stop never does: 
 Usage: pixi run ui
 """
 
+import ipaddress
 import json
 import os
 import pty
@@ -27,6 +28,7 @@ import sys
 import threading
 import time
 import tomllib
+import traceback
 from multiprocessing.connection import Listener
 from pathlib import Path
 
@@ -69,6 +71,9 @@ STOPPING = "Stopping. The follower will hold its position. Support it, then pres
 NOT_HOLDING = "The follower is not holding."
 TASK_TEXT = re.compile(r"[A-Za-z0-9 .,_-]{0,200}")  # the instruction goes between quotes in a shell command
 NUMBERS = {"episodes": (1, 1000, True), "episode": (0, 100000, True), "duration": (1, 3600, False), "steps": (1, 1000000, True)}  # low, high, whole
+CONFIG_EXIT = 78  # the server cannot start as configured (no calibration, a host that means every address): the unit does not restart it
+SHUTDOWN_WAIT = 120  # seconds a server that is told to stop waits for the running stage to end; the unit's TimeoutStopSec is longer
+LOOP_ERROR_PAUSE = 0.5  # seconds the main loop pauses after a turn that failed
 SERVER = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")  # a Tailscale address or host name: it reaches the rollout's shell command
 
 
@@ -100,10 +105,41 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 METRIC = re.compile(r"(?<!\S)(\w+):([0-9.e+-]+)([KMB]?)(?=\s|$)")
 
 
+def refuse_to_start(message: str) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(CONFIG_EXIT)
+
+
 def require_calibration(arms: dict) -> None:
     """Exit with a message that names the way out when no arm has a calibration record on this computer."""
     if not any(record.is_file() for _, record in arms.values()):
-        sys.exit("No calibration on this computer. Run `pixi run restore-calibration`, or `pixi run calibrate-follower` for a new arm.")
+        refuse_to_start("No calibration on this computer. Run `pixi run restore-calibration`, or `pixi run calibrate-follower` for a new arm.")
+
+
+def ui_host() -> str:
+    """The address the server listens on (ELBO_UI_HOST, default this computer only). One that means every address is refused."""
+    host = os.environ.get("ELBO_UI_HOST") or "127.0.0.1"
+    try:
+        unspecified = ipaddress.ip_address(host.strip("[]")).is_unspecified
+    except ValueError:  # a name
+        unspecified = False
+    if unspecified:
+        refuse_to_start(f"ELBO_UI_HOST={host} would listen on every address, and the server can move the arm. "
+                        f"Set it to this computer's Tailscale address (`tailscale ip -4`).")
+    return host
+
+
+def stage_file() -> Path:
+    """Names the running stage while there is one, so `pixi run update` can refuse: "<server pid> <stage>"."""
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"elbo-ui-{os.getuid()}.stage"
+
+
+def stop_on_sigterm(signum, frame) -> None:
+    """Stopping the service (SIGTERM, passed on by pixi) ends the server the way Ctrl-C does: the running stage is ended gently."""
+    raise KeyboardInterrupt
+
+
+STAGE_FILE = stage_file()
 
 
 def check_name(name: str) -> None:
@@ -159,7 +195,8 @@ def arguments(stage: str, request: dict) -> dict:
 
 def command(stage: str, values: dict) -> list[str]:
     environment = os.environ.get("PIXI_ENVIRONMENT_NAME", "default")
-    return ["pixi", "run", "-e", environment, stage, *(str(value).lower() if isinstance(value, bool) else str(value) for value in values.values())]
+    # Under the service pixi is not on PATH; pixi tells its tasks where it is.
+    return [os.environ.get("PIXI_EXE", "pixi"), "run", "-e", environment, stage, *(str(value).lower() if isinstance(value, bool) else str(value) for value in values.values())]
 
 
 def torque_on(bus) -> bool:
@@ -179,7 +216,7 @@ class Pipeline:
     def __init__(self):
         services = [Service(f"/pipeline/{name}", schema=foxglove.ServiceSchema(f"/pipeline/{name}"), handler=handler)
                     for name, handler in self.handlers().items()]
-        self.host = os.environ.get("ELBO_UI_HOST") or "127.0.0.1"
+        self.host = ui_host()
         self.twin = Twin(host=self.host, capabilities=[Capability.Services], supported_encodings=["json"], services=services)
         self.log = LogChannel("/pipeline/log")
         self.twin.image("wrist_recorded", np.zeros((1, 1, 3), np.uint8))  # the topic exists before the first replay
@@ -200,6 +237,8 @@ class Pipeline:
         self.network_refusal = ""
         self.version = versions(Path(__file__).parents[1])
         self.pushed: dict[str, bool] = {}  # dataset name: is it fully on Hugging Face; the status reads this, it never asks the network
+        self.episodes: dict[str, int] = {}  # dataset name: the last episode count that could be read
+        self.complained = ""  # the last unexpected error that was logged, so one that repeats is logged once
         # A restart must not hide a powered follower. One that cannot be read now is unknown, not slack: the idle view reads it when it opens it.
         self.holding = bool(self.follower_torque_on())
         if self.holding:
@@ -448,9 +487,33 @@ class Pipeline:
         self.stop_steps, self.signalled_at = 0, 0.0
         self.started, self.stopping, self.stage = time.time(), False, stage
         self.pending = False
+        try:
+            STAGE_FILE.write_text(f"{os.getpid()} {stage}\n")
+        except OSError as error:  # only `update` reads it
+            self.complain("Writing the stage file", error)
         threading.Thread(target=self.read_output, args=(stage,), daemon=True).start()
 
     def read_output(self, stage: str) -> None:
+        """Show the stage's output until its terminal closes, then do its end bookkeeping, which always runs."""
+        try:
+            self.pump_output(stage)
+        except Exception as error:
+            self.complain("Reading the stage's output", error)
+            self.drain()  # the stage must not block on a full terminal while it is waited for
+        finally:
+            self.finish(stage)
+
+    def drain(self) -> None:
+        while True:
+            try:
+                if select.select([self.terminal], [], [], 1)[0] and not os.read(self.terminal, 65536):
+                    return
+            except BlockingIOError:
+                continue
+            except OSError:
+                return
+
+    def pump_output(self, stage: str) -> None:
         pending = b""
         while True:
             if not select.select([self.terminal], [], [], PROMPT_WAIT if pending else 1)[0]:
@@ -469,21 +532,33 @@ class Pipeline:
                 if not data:
                     lines = [pending]
             for line in lines:
-                if text := ANSI.sub("", line.decode(errors="replace")).strip():
-                    self.say(text)
-                    if stage == "train" and (numbers := metrics(text)):
-                        self.train_metrics.log(numbers)
+                try:  # one line that cannot be handled must not end the reader
+                    if text := ANSI.sub("", line.decode(errors="replace")).strip():
+                        self.say(text)
+                        if stage == "train" and (numbers := metrics(text)):
+                            self.train_metrics.log(numbers)
+                except Exception as error:
+                    self.complain("Showing a line of the stage's output", error)
             if not data:
                 break
-        _, code = os.waitpid(self.pid, 0)
-        with self.terminal_lock:  # from here no write or signal can reach the dead stage
-            os.close(self.terminal)
-            self.terminal = self.pid = None
-            self.backing_up = stage in CALIBRATES and not code
-            stopped = self.stopping
-        self.say(f"{stage} ended" + (f" with exit code {os.waitstatus_to_exitcode(code)}" if code else ""),
-                 LogLevel.Error if code else LogLevel.Info)
+
+    def finish(self, stage: str) -> None:
+        """The end of a stage: reap it, read the follower's torque, back up, stamp. Whatever fails, the server is free afterwards."""
         try:
+            try:
+                _, code = os.waitpid(self.pid, 0)
+            except ChildProcessError:  # reaped elsewhere: its exit status is lost
+                code = 1 << 8
+            with self.terminal_lock:  # from here no write or signal can reach the dead stage
+                try:
+                    os.close(self.terminal)
+                except OSError:
+                    pass
+                self.terminal = self.pid = None
+                self.backing_up = stage in CALIBRATES and not code
+                stopped = self.stopping
+            self.say(f"{stage} ended" + (f" with exit code {os.waitstatus_to_exitcode(code)}" if code else ""),
+                     LogLevel.Error if code else LogLevel.Info)
             if STAGES[stage]:
                 self.check_hold(stage, code, stopped)
             if stage == "calibrate-follower" and not code:
@@ -492,10 +567,25 @@ class Pipeline:
                 self.back_up(CALIBRATES[stage])
             if stage == "record":  # a recording whose upload failed still carries its calibration
                 self.stamp(self.replaying[0], upload=not code)
+        except Exception as error:
+            self.complain(f"Ending {stage}", error)
         finally:
             self.backing_up = False
             self.stage = None  # the main loop takes the arms back
+            STAGE_FILE.unlink(missing_ok=True)
             self.refresh_pushed()
+
+    def complain(self, doing: str, error: BaseException) -> None:
+        """Log an unexpected error once, to the log panel and the journal; the same error again is not logged again."""
+        message = f"{doing} failed: {type(error).__name__}: {error}"
+        if message == self.complained:
+            return
+        self.complained = message
+        traceback.print_exception(error, file=sys.stderr)
+        try:
+            self.say(message, LogLevel.Error)
+        except Exception:
+            pass
 
     def back_up(self, arm: str) -> None:
         """Copy the new calibration to the private repository; a failure is logged and leaves it saved on this computer only."""
@@ -562,7 +652,10 @@ class Pipeline:
         LeRobot switches the torque on in connect(); a stage that dies before its disconnect() (killed, the leader's cable lost,
         configure() failing midway) leaves it on, and a rollout or replay leaves it on by design.
         """
-        on = self.follower_torque_on()
+        try:
+            on = self.follower_torque_on()
+        except Exception:  # whatever went wrong, the follower is not known to be slack
+            on = None
         if on is False:  # off everywhere: the stage switched it off, or never on (e.g. no policy server)
             return
         self.holding = True
@@ -651,22 +744,43 @@ class Pipeline:
         else:
             time.sleep(1 / 30)
 
-    def status_message(self) -> dict:
+    def dataset_list(self) -> dict:
+        """name: {episodes, pushed}. LeRobot rewrites meta/info.json in place while it records: a file that cannot be read
+        right now keeps the last count that could be."""
         datasets = {}
         for info in Path("datasets").glob("*/meta/info.json"):
-            datasets[info.parts[1]] = {"episodes": json.loads(info.read_text()).get("total_episodes"), "pushed": self.pushed.get(info.parts[1], False)}
-        record = ARMS["follower"][1]
+            name = info.parts[1]
+            try:
+                episodes = json.loads(info.read_text())["total_episodes"]
+            except (OSError, ValueError, TypeError, KeyError):
+                episodes = self.episodes.get(name)
+            else:
+                self.episodes[name] = episodes
+            datasets[name] = {"episodes": episodes, "pushed": self.pushed.get(name, False)}
+        return datasets
+
+    def status_message(self) -> dict:
+        """What /pipeline/status says. It cannot raise: every part that reads a file has its own fallback."""
+        stage = self.stage
         try:
-            identity = calibration_identity(record)
-        except (OSError, ValueError, KeyError):  # no record, or one that is damaged: the status still goes out
+            datasets = self.dataset_list()
+        except Exception:
+            datasets = {}
+        try:
+            identity = calibration_identity(ARMS["follower"][1])
+        except Exception:  # no record, or one that is damaged: the status still goes out
             identity = {"id": "", "date": None}
+        try:
+            trained = sorted(path.parts[2] for path in Path("outputs/train").glob("*/checkpoints/last"))
+        except Exception:
+            trained = []
         return {
-            "stage": "backing up the new calibration" if self.backing_up else self.network or self.stage or ("holding" if self.holding else "idle"),
+            "stage": "backing up the new calibration" if self.backing_up else self.network or stage or ("holding" if self.holding else "idle"),
             "holding": self.holding,
-            "seconds": round(time.time() - self.started) if self.stage else 0,
+            "seconds": round(time.time() - self.started) if stage else 0,
             "last_line": self.last_line,
             "datasets": datasets,  # name: {episodes, pushed}
-            "trained": sorted(path.parts[2] for path in Path("outputs/train").glob("*/checkpoints/last")),
+            "trained": trained,
             "version": self.version,
             "calibration": identity,
         }
@@ -676,40 +790,74 @@ class Pipeline:
 
     def loop(self) -> None:
         print(f"Open Foxglove with `pixi run foxglove` (ws://{self.host}:8765). Ctrl-C to stop.")
-        published = 0.0
+        self.published = 0.0
         try:
             while True:
-                if not self.stage and not self.requests.empty():
-                    stage, values = self.requests.get()
-                    if self.holding:  # the idle view found the follower powered after the start was accepted
-                        self.pending = False
-                        self.say(f"{stage} did not start: {HOLD_STOP}", LogLevel.Warning)
-                    else:
-                        self.run(stage, values)
-                if self.stage and STAGES[self.stage]:
-                    time.sleep(0.05)  # the stage has the arms and shows them through the relay
-                else:
-                    try:
-                        self.show_arms()
-                    except Exception as error:  # e.g. a port still held for a moment after a stage
-                        self.close_arms()
-                        self.last_line = f"Arms not readable: {error}"
-                        time.sleep(1)
-                if time.time() - published > 0.5:
-                    published = time.time()
-                    self.publish_status()
-        except KeyboardInterrupt:
+                try:
+                    self.turn()
+                except Exception as error:  # one bad turn must not end the server, nor the stage it runs
+                    self.complain("A turn of the main loop", error)
+                    time.sleep(LOOP_ERROR_PAUSE)
+        except KeyboardInterrupt:  # Ctrl-C, or SIGTERM when the service is stopped (stop_on_sigterm): a deliberate shutdown
             pass
         finally:
+            self.shut_down()
+
+    def turn(self) -> None:
+        """One turn of the main loop: start a queued stage, show the arms while no stage has them, publish the status."""
+        stage = self.stage  # read once: the reader thread may clear it at any moment
+        if not stage and not self.requests.empty():
+            stage, values = self.requests.get()
+            if self.holding:  # the idle view found the follower powered after the start was accepted
+                self.pending = False
+                self.say(f"{stage} did not start: {HOLD_STOP}", LogLevel.Warning)
+            else:
+                try:
+                    self.run(stage, values)
+                except Exception as error:
+                    self.pending = False
+                    self.say(f"{stage} did not start: {error}", LogLevel.Error)
+            stage = self.stage
+        if stage and STAGES[stage]:
+            time.sleep(0.05)  # the stage has the arms and shows them through the relay
+        else:
             try:
-                self.interrupt()
-                time.sleep(2)  # let the stage switch the follower's torque off
-            except (RuntimeError, ProcessLookupError):  # no stage, or one that has just ended
-                pass
+                self.show_arms()
+            except Exception as error:  # e.g. a port still held for a moment after a stage
+                self.close_arms()
+                self.last_line = f"Arms not readable: {error}"
+                time.sleep(1)
+        if time.time() - self.published > 0.5:
+            self.published = time.time()
+            self.publish_status()
+
+    def shut_down(self) -> None:
+        """End the running stage the gentle way (a recording finishes and uploads), wait for it, bounded, then stop the server.
+
+        Nothing is written to a motor here: a rollout or replay leaves the follower holding, and the next start finds it powered.
+        """
+        try:
+            stage = self.stage
+            if stage:
+                self.say(f"The server is stopping: ending {stage} (waiting up to {SHUTDOWN_WAIT} s).", LogLevel.Warning)
+                if stage == "record" and not self.stopping:
+                    self.stopping = True
+                    self.to_stage(b"q")
+                else:
+                    self.interrupt()
+                deadline = time.monotonic() + SHUTDOWN_WAIT
+                while self.stage and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if self.stage:
+                    self.say(f"{stage} did not end within {SHUTDOWN_WAIT} s.", LogLevel.Error)
+        except (RuntimeError, ProcessLookupError):  # no stage, or one that has just ended
+            pass
+        finally:
             self.close_arms()
             self.twin.stop()
 
 
 if __name__ == "__main__":
     require_calibration(ARMS)
+    signal.signal(signal.SIGTERM, stop_on_sigterm)
     Pipeline().loop()

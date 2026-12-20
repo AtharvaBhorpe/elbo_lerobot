@@ -120,16 +120,26 @@ cmd = """mkdir -p $HOME/.config/systemd/user \
   && systemctl --user enable --now elbo-ui"""
 description = "Install the Foxglove server as a user service that starts with the computer (run once on the robot computer)"
 
-# Stop the server, pull, install both environments, start the server. A failure on the way still starts the server
+# Refuse while the server runs a stage (it names it in a file while it does). Otherwise stop the server, pull, install both
+# environments, install the unit file if it changed, start the server. A failure on the way still starts the server
 # again (with the code that is there), and the task then ends with an error so the failure is seen. That includes a start that fails.
 [feature.arm.tasks.update]
 cmd = """bash -c 'cd "$PIXI_PROJECT_ROOT"
+stage_file="${XDG_RUNTIME_DIR:-/tmp}/elbo-ui-$(id -u).stage"
+if [ -f "$stage_file" ] && read -r pid stage < "$stage_file" && kill -0 "$pid" 2>/dev/null; then
+  echo "$stage is running on the Foxglove server. Stop it there first, then run update again." >&2
+  exit 1
+fi
 status=0
+unit="$HOME/.config/systemd/user/elbo-ui.service"
 systemctl --user stop elbo-ui
 git pull --ff-only && pixi install -e robot && pixi install -e calibrate || status=1
+if ! cmp -s deploy/elbo-ui.service "$unit"; then
+  { mkdir -p "$(dirname "$unit")" && cp deploy/elbo-ui.service "$unit" && systemctl --user daemon-reload; } || status=1
+fi
 systemctl --user start elbo-ui || status=1
 exit $status'"""
-description = "Update the robot computer: stop the server, git pull, install the environments, start the server again"
+description = "Update the robot computer: refused while a stage runs; stop the server, git pull, install the environments and the unit, start the server again"
 
 [feature.arm.tasks.teleoperate]
 depends-on = ["_follower-calibration", "_camera-setup"]

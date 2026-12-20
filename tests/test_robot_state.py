@@ -195,10 +195,10 @@ def test_restore_of_an_unknown_set_lists_the_sets_that_exist(tmp_path, remote):
     assert "set9" in str(stop.value) and "set1" in str(stop.value)
 
 
-def test_missing_calibration_names_the_restore_task(ui, tmp_path):
-    with pytest.raises(SystemExit) as stop:
+def test_missing_calibration_names_the_restore_task(ui, tmp_path, capsys):
+    with pytest.raises(SystemExit):
         ui.require_calibration({"follower": ("p", tmp_path / "none.json")})
-    assert "restore-calibration" in str(stop.value)
+    assert "restore-calibration" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", ["..", "a/b", "", ".hidden", "-x"])

@@ -123,6 +123,7 @@ def pipeline(ui, fake_bus, monkeypatch, tmp_path):
         records[arm] = ("/dev/null", path)
     monkeypatch.setattr(ui, "ARMS", records)
     monkeypatch.setattr(ui, "RELAY_SOCKET", str(tmp_path / "relay.sock"))
+    monkeypatch.setattr(ui, "STAGE_FILE", tmp_path / "elbo-ui.stage")  # never the real one of a server running on this computer
     server_options = {}
     monkeypatch.setattr(ui.foxglove, "start_server", lambda **options: server_options.update(options) or SimpleNamespace(stop=lambda: None))
     monkeypatch.setattr(ui.cv2, "VideoCapture", FakeCamera)

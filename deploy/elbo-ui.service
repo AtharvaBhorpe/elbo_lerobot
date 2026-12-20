@@ -5,9 +5,17 @@ Description=Elbo Foxglove server (twin and buttons)
 
 [Service]
 WorkingDirectory=%h/Projects/elbo_lerobot
+# The stages the server starts run pixi again (`pixi run -e calibrate` inside the calibrate tasks).
+Environment=PATH=%h/.pixi/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.pixi/bin/pixi run -e robot ui
 Restart=on-failure
 RestartSec=5
+# 78: no calibration on this computer, or ELBO_UI_HOST means every address. Restarting does not help.
+RestartPreventExitStatus=78
+# Stopping: SIGTERM goes to pixi only, which passes it to the server; the server ends the running stage the gentle way
+# (a recording finishes and uploads) and waits up to 120 s for it. Only after TimeoutStopSec is everything killed.
+KillMode=mixed
+TimeoutStopSec=180
 
 [Install]
 WantedBy=default.target

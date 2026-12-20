@@ -157,6 +157,7 @@ def test_negative_servo_reading_is_wrapped():
 
 def test_button_requests_become_pixi_commands(ui, monkeypatch, tmp_path):
     monkeypatch.setenv("PIXI_ENVIRONMENT_NAME", "robot")
+    monkeypatch.delenv("PIXI_EXE", raising=False)  # pixi sets it in its tasks; see test_the_stages_run_the_pixi_that_runs_the_server
 
     def argv(stage, request):
         command = ui.command(stage, ui.arguments(stage, request))
