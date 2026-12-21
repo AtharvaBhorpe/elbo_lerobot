@@ -83,7 +83,7 @@ def test_the_commands_factories_build_the_elbo_classes(tmp_path):
     teleop = make_teleoperator_from_config(ElboLeaderConfig(port="/dev/null", id="test", calibration_dir=tmp_path),
                                            arm_action_prefix=getattr(robot, "arm_action_prefix", ""))
     assert type(robot) is ElboFollower and type(teleop) is ElboLeader
-    assert robot.record_sent_action is False  # a recording saves the leader's action, as before 0.7.1 (see the README)
+    assert robot.record_sent_action is False  # a recording saves the leader's action, as before 0.7.1
 
 
 def test_twin_angles_match_the_calibrator_and_lerobot(tmp_path, monkeypatch):
