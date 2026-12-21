@@ -362,6 +362,27 @@ def test_another_ctrl_c_while_the_server_waits_for_the_stage_is_ignored(pipeline
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # what the wait changed is put back
 
 
+def test_a_ctrl_c_right_after_the_server_starts_stopping_is_ignored_too(pipeline, monkeypatch):
+    """The second Ctrl-C lands while the server logs that it is stopping, before it waits for the stage."""
+    pipeline.run_fake("train", child=["sh", "-c", "trap 'exit 0' INT; printf 'trap %s\\n' set; while :; do sleep 0.05; done"])
+    assert pipeline.wait_for_log("trap set")
+    stop_at_once(pipeline, monkeypatch)
+    say = pipeline.pipeline.say
+
+    def say_and_press_again(text, *args, **kwargs):
+        say(text, *args, **kwargs)
+        if text.startswith("The server is stopping"):
+            os.kill(os.getpid(), signal.SIGINT)
+
+    monkeypatch.setattr(pipeline.pipeline, "say", say_and_press_again)
+    try:
+        pipeline.loop()
+    except KeyboardInterrupt:
+        pytest.fail("a Ctrl-C before the wait ended the server")
+    assert pipeline.stage is None
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
 def test_a_running_stage_is_named_in_a_file_update_can_read(pipeline, ui, tmp_path):
     pipeline.run_fake("train", child=["sleep", "5"])
     assert (tmp_path / "elbo-ui.stage").read_text() == f"{os.getpid()} train\n"
@@ -543,12 +564,41 @@ def test_a_calibration_committed_whose_last_torque_off_failed_is_backed_up(pipel
     assert pipeline.wait_for_log("ended with exit code 1", timeout=0) and pipeline.wait_for_log("press Align leader", timeout=0)
 
 
+# what is true after a restore that may not have completed: the follower's record can be compared with its motors; the
+# leader's cannot (align-leader moved its range), but Align leader writes its whole calibration again from that record
+RESTORE_ADVICE = {"calibrate-follower": "systemctl --user stop elbo-ui) and run `pixi run check-arm follower`",
+                  "calibrate-leader": "press Align leader: it writes the leader's calibration again from its record"}
+
+
 @pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
 def test_a_restore_that_did_not_complete_is_named_in_the_log(pipeline, stage):
     pipeline.run_fake(stage, child=["sh", "-c", "exit 4"])
     pipeline.wait_idle()
     assert pipeline.wait_for_log(f"{stage} ended with exit code 4: the restore of the previous calibration did not complete; "
                                  "the calibrator's lines above name the joints", timeout=0)
+    assert pipeline.wait_for_log(RESTORE_ADVICE[stage], timeout=0)
+
+
+@pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
+def test_a_calibration_ended_by_a_signal_may_not_have_restored(pipeline, stage):
+    """Stop's SIGTERM or SIGKILL can cut the calibrator's restore short; pixi also reports the calibrator's exit 130 as SIGINT."""
+    pipeline.run_fake(stage, child=["sh", "-c", "kill -TERM $$"])
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log(f"{stage} ended with exit code -15: the restore of the previous calibration may not have completed "
+                                 "(the calibrator's lines above say \"restored and verified\" if it did)", timeout=0)
+    assert pipeline.wait_for_log(RESTORE_ADVICE[stage], timeout=0)
+
+
+@pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
+def test_a_record_missing_after_a_calibration_is_named_with_the_old_one(pipeline, ui, backups, stage):
+    """Killed between moving the old record aside and writing the new one: nothing to back up, nothing to align to."""
+    record = ui.ARMS[ui.CALIBRATES[stage]][1]
+    pipeline.run_fake(stage, child=["sh", "-c", f"rm '{record}'; exit 1"])
+    pipeline.wait_idle()
+    assert backups == []
+    assert pipeline.wait_for_log(f"{record} is missing or cannot be read: the calibrator was stopped while it replaced it. "
+                                 f"The old one is {record.stem}.<time>.previous.json in {record.parent}", timeout=0)
+    assert not any("Align leader" in line or "backed up" in line for line in pipeline.lines)
 
 
 def test_exit_code_4_of_another_stage_is_not_a_restore(pipeline):
@@ -821,7 +871,7 @@ def test_an_answer_to_a_stage_that_is_not_reading_is_refused_and_never_blocks(pi
         for _ in range(2000):  # the terminal's input buffer fills after a few hundred answers
             pipeline.call("answer", {"text": "x" * 100})
     assert time.monotonic() - started < 5
-    assert pipeline.call("stop", {}) == {"message": "Interrupted calibrate-follower"}  # Stop is not held up by a stuck write
+    assert pipeline.call("stop", {})["message"].startswith("Interrupted calibrate-follower")  # Stop is not held up by a stuck write
     pipeline.wait_idle()
 
 
@@ -851,6 +901,25 @@ TRAPS = "trap 'printf \"got %s\\n\" INT' INT; trap 'printf \"got %s\\n\" TERM' T
 @pytest.fixture
 def quick_escalation(ui, monkeypatch):
     monkeypatch.setattr(ui, "ESCALATE_AFTER", 0.3)
+
+
+@pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
+def test_stop_gives_a_calibration_time_to_restore_before_it_ends_it_harder(pipeline, ui, quick_escalation, monkeypatch, stage):
+    monkeypatch.setattr(ui, "RESTORE_WAIT", 1.0)
+    pipeline.run_fake(stage, child=["sh", "-c", TRAPS])
+    assert pipeline.wait_for_log("trap set")
+    assert pipeline.call("stop", {}) == {"message": f"Interrupted {stage}: the calibrator is putting the previous calibration back. "
+                                                    "Wait for it to end: pressing Stop again after 1 seconds ends it harder and "
+                                                    "can cut the restore short."}
+    time.sleep(0.5)  # past ESCALATE_AFTER, within RESTORE_WAIT
+    assert "wait 1 seconds" in pipeline.call("stop", {})["message"]
+    time.sleep(0.6)
+    assert not any("got TERM" in line for line in pipeline.lines)
+    assert "SIGTERM" in pipeline.call("stop", {})["message"]
+    assert pipeline.wait_for_log("got TERM")
+    time.sleep(1.1)
+    pipeline.call("stop", {})
+    pipeline.wait_idle()
 
 
 def test_stop_escalates_from_ctrl_c_to_sigterm_to_sigkill(pipeline, quick_escalation):
@@ -1515,6 +1584,11 @@ def test_the_stop_button_says_what_stop_does_now():
     tip = panels["CallService!stop"]["buttonTooltip"]
     assert "Ending Teleoperate or Record lets the follower go slack: support it first" in tip
     assert "After Rollout or Replay it holds until Release" in tip and "switch off" not in tip
+
+
+def test_the_stop_button_gives_the_waits_stop_uses(ui):
+    tip = json.loads((ROOT / "foxglove/elbo_twin.json").read_text())["configById"]["CallService!stop"]["buttonTooltip"]
+    assert f"again after {ui.ESCALATE_AFTER:g} seconds" in tip and f"During a recalibration wait {ui.RESTORE_WAIT:g} seconds" in tip
 
 
 @pytest.mark.parametrize("path", ["scripts/ui.py", "README.md", "pixi.toml", "foxglove/elbo_twin.json"])

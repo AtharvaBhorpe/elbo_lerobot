@@ -56,6 +56,12 @@ CALIBRATES = {"calibrate-follower": "follower", "calibrate-leader": "leader"}  #
 ANSWERED = set(CALIBRATES)  # the stages that ask questions (the calibrator's input()); align-leader asks none
 ANSWER_LENGTH = 100  # characters of one answer; the server adds the newline
 ESCALATE_AFTER = 2.0  # seconds after one stop signal before another Stop sends a harder one
+RESTORE_WAIT = 15.0  # the same after Stop's Ctrl-C to a calibration: its restore of the previous calibration takes 5 to 10 s on a dead bus
+# What to do when a calibration's restore may not have completed. The leader's motors cannot be compared with its record
+# (align-leader moved their range), but Align leader writes its whole calibration again from that record.
+RESTORE_CHECK = {"follower": "Before anything else, stop this server (on the robot computer: systemctl --user stop elbo-ui) "
+                             "and run `pixi run check-arm follower`: it compares the motors with the record.",
+                 "leader": "Before anything else, press Align leader: it writes the leader's calibration again from its record."}
 NEEDS_ACCOUNT = {"record", "replay", "rollout", "train"}  # stages whose task names $HF_USER
 PREPARED = {"record", "replay", "rollout"}  # stages that look at a dataset before they start (see Pipeline.prepare)
 UPLOAD_TIMEOUT = 60  # seconds the upload of a calibration stamp may take
@@ -354,8 +360,9 @@ class Pipeline:
             if not stage:
                 raise RuntimeError("Nothing is running.")
             with self.stop_lock:  # two presses at once count as one
-                if self.stop_steps and time.monotonic() - self.signalled_at < ESCALATE_AFTER:
-                    return reply(f"{stage} was just told to stop. If it does not end, wait {ESCALATE_AFTER:g} seconds "
+                wait = RESTORE_WAIT if stage in CALIBRATES else ESCALATE_AFTER
+                if self.stop_steps and time.monotonic() - self.signalled_at < wait:
+                    return reply(f"{stage} was just told to stop. If it does not end, wait {wait:g} seconds "
                                  f"and press Stop once more to end it harder.")
                 steps = ["finish", "interrupt", "terminate", "kill"] if stage == "record" else ["interrupt", "terminate", "kill"]
                 step = steps[min(self.stop_steps, len(steps) - 1)]
@@ -372,7 +379,9 @@ class Pipeline:
                 self.signalled_at = time.monotonic()
             held = " If the follower's motors stay on it holds its position: support it, then press Release."
             return reply({"finish": "Finishing the recording. Press Stop again to interrupt it.",
-                          "interrupt": STOPPING if stage in ("rollout", "replay") else f"Interrupted {stage}",
+                          "interrupt": STOPPING if stage in ("rollout", "replay") else f"Interrupted {stage}" + (
+                              f": the calibrator is putting the previous calibration back. Wait for it to end: pressing Stop again "
+                              f"after {RESTORE_WAIT:g} seconds ends it harder and can cut the restore short." if stage in CALIBRATES else ""),
                           "terminate": f"{stage} did not end on Ctrl-C: sent it SIGTERM. If it does not end, press Stop once more to kill it."
                                        + (held if STAGES[stage] else ""),
                           "kill": f"Killed {stage}." + (held if STAGES[stage] else "")}[step])
@@ -599,15 +608,24 @@ class Pipeline:
                     pass
                 self.terminal = self.pid = None
                 # The calibrator can commit and still exit 1 (its last torque-off failed): back up what it wrote, whatever the code.
-                recalibrated = self.backing_up = stage in CALIBRATES and record_id(CALIBRATES[stage]) != self.record_before
+                record = record_id(CALIBRATES[stage]) if stage in CALIBRATES else None
+                recalibrated = self.backing_up = record is not None and record != self.record_before
                 stopped = self.stopping
             exit_code = os.waitstatus_to_exitcode(code)
-            restore = (": the restore of the previous calibration did not complete; the calibrator's lines above name the joints"
-                       if stage in CALIBRATES and exit_code == 4 else "")
-            self.say(f"{stage} ended" + (f" with exit code {exit_code}{restore}" if code else ""),
-                     LogLevel.Error if code else LogLevel.Info)
+            restore = ""
+            if stage in CALIBRATES and exit_code == 4:
+                restore = ": the restore of the previous calibration did not complete; the calibrator's lines above name the joints. "
+            elif stage in CALIBRATES and exit_code < 0:  # Stop's SIGTERM or kill; pixi also turns the calibrator's 130 into SIGINT
+                restore = (": the restore of the previous calibration may not have completed "
+                           "(the calibrator's lines above say \"restored and verified\" if it did). ")
+            self.say(f"{stage} ended" + (f" with exit code {exit_code}{restore}" if code else "")
+                     + (RESTORE_CHECK[CALIBRATES[stage]] if restore else ""), LogLevel.Error if code else LogLevel.Info)
             if STAGES[stage]:
                 self.check_hold(stage, code, stopped)
+            if stage in CALIBRATES and record is None and self.record_before is not None:
+                path = ARMS[CALIBRATES[stage]][1]
+                self.say(f"{path} is missing or cannot be read: the calibrator was stopped while it replaced it. "
+                         f"The old one is {path.stem}.<time>.previous.json in {path.parent}.", LogLevel.Error)
             if stage == "calibrate-follower" and recalibrated:
                 self.say("Now press Align leader, so the leader fits the new follower calibration.")
             if recalibrated:  # last, so the status's last line says whether the backup worked
@@ -885,6 +903,10 @@ class Pipeline:
         while its end steps run (torque read, calibration backup, stamp upload). Nothing is written to a motor here: a rollout or
         replay leaves the follower holding, and the next start finds it powered.
         """
+        asked_again = []  # first thing: a second Ctrl-C or SIGTERM from here on is logged by the wait, never raised
+        main = threading.current_thread() is threading.main_thread()  # only the main thread may change signal handlers
+        previous = {number: signal.signal(number, lambda number, frame: asked_again.append(number))
+                    for number in (signal.SIGINT, signal.SIGTERM)} if main else {}
         try:
             stage = self.stage
             if stage:
@@ -898,31 +920,25 @@ class Pipeline:
                             self.interrupt()
                 except (RuntimeError, ProcessLookupError):  # its process has ended; its end steps may still run
                     pass
-                self.wait_for_stage(stage)
+                self.wait_for_stage(stage, asked_again)
         finally:
             self.close_arms()
             self.twin.stop()
-
-    def wait_for_stage(self, stage: str) -> None:
-        """Wait, bounded, until the stage and its end steps are done. Another Ctrl-C or SIGTERM meanwhile is logged and ignored."""
-        asked_again = []
-        ignored = (signal.SIGINT, signal.SIGTERM)
-        main = threading.current_thread() is threading.main_thread()  # only the main thread may change signal handlers
-        previous = {number: signal.signal(number, lambda number, frame: asked_again.append(number)) for number in ignored} if main else {}
-        try:
-            deadline = time.monotonic() + SHUTDOWN_WAIT
-            told = 0
-            while self.stage and time.monotonic() < deadline:
-                if len(asked_again) > told:
-                    told = len(asked_again)
-                    self.say(f"Asked again to stop: still waiting for {stage} to end (at most {deadline - time.monotonic():.0f} s more).",
-                             LogLevel.Warning)
-                time.sleep(0.05)
-            if self.stage:
-                self.say(f"{stage} did not end within {SHUTDOWN_WAIT} s.", LogLevel.Error)
-        finally:
             for number, handler in previous.items():
                 signal.signal(number, handler)
+
+    def wait_for_stage(self, stage: str, asked_again: list) -> None:
+        """Wait, bounded, until the stage and its end steps are done. Another Ctrl-C or SIGTERM meanwhile (in asked_again) is logged."""
+        deadline = time.monotonic() + SHUTDOWN_WAIT
+        told = 0
+        while self.stage and time.monotonic() < deadline:
+            if len(asked_again) > told:
+                told = len(asked_again)
+                self.say(f"Asked again to stop: still waiting for {stage} to end (at most {deadline - time.monotonic():.0f} s more).",
+                         LogLevel.Warning)
+            time.sleep(0.05)
+        if self.stage:
+            self.say(f"{stage} did not end within {SHUTDOWN_WAIT} s.", LogLevel.Error)
 
 
 if __name__ == "__main__":

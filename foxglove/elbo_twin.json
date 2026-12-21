@@ -245,7 +245,7 @@
       "layout": "vertical",
       "timeoutSeconds": 10,
       "buttonText": "Stop",
-      "buttonTooltip": "Ends the running stage. Ending Teleoperate or Record lets the follower go slack: support it first. After Rollout or Replay it holds until Release. If the stage does not end, press it again after 2 seconds to end it harder (SIGTERM, then kill)",
+      "buttonTooltip": "Ends the running stage. Ending Teleoperate or Record lets the follower go slack: support it first. After Rollout or Replay it holds until Release. If the stage does not end, press it again after 2 seconds to end it harder (SIGTERM, then kill). During a recalibration wait 15 seconds: the calibrator puts the previous calibration back first, and ending it harder can cut that short",
       "buttonColor": "#c62828"
     },
     "CallService!release": {
