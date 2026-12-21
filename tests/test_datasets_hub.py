@@ -368,9 +368,13 @@ def test_a_damaged_hub_stamp_is_none(monkeypatch):
 
 def test_a_new_recording_under_a_name_the_hub_has_is_refused(monkeypatch):
     """LeRobot would upload the new episodes over the Hub's (after free-space, nothing here says the dataset exists)."""
-    with pytest.raises(RuntimeError, match=r"someone/cube is already on Hugging Face.*press Record in Foxglove.*hf download someone/cube "
-                                           r"--repo-type dataset --local-dir datasets/cube.*resume"):
+    monkeypatch.setenv("PIXI_ENVIRONMENT_NAME", "default")
+    with pytest.raises(RuntimeError) as refusal:
         datasets_hub.check_new("cube", "false")
+    assert "someone/cube is already on Hugging Face" in str(refusal.value) and "press Record in Foxglove" in str(refusal.value)
+    # commands that work as typed: inside pixi, with the real repository, and record's positional arguments (resume is the 4th)
+    assert ("`pixi run -e default hf download someone/cube --repo-type dataset --local-dir datasets/cube`, "
+            'then `pixi run -e default record "<task>" cube <episodes> true`') in str(refusal.value)
 
 
 def test_a_new_recording_under_a_new_name_and_a_continued_one_go_ahead(monkeypatch):

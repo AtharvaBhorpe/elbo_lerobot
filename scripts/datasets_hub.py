@@ -164,9 +164,11 @@ def check_new(name: str, resume: str) -> None:
     except Exception as error:
         raise RuntimeError(f"Hugging Face could not be reached to check that {repo} does not exist yet; nothing was recorded ({error}).") from error
     if exists:
+        pixi = f"pixi run -e {os.environ.get('PIXI_ENVIRONMENT_NAME', 'robot')}"  # the environment this recording runs in
         raise RuntimeError(f"{repo} is already on Hugging Face: a new recording would upload over it. Continue it instead: press Record "
-                           f"in Foxglove with this name (it downloads the dataset first), or run `hf download {repo} --repo-type dataset "
-                           f"--local-dir datasets/{name}` and record with resume=true. Or choose another name.")
+                           f"in Foxglove with this name (it downloads the dataset first), or run `{pixi} hf download {repo} --repo-type "
+                           f"dataset --local-dir datasets/{name}`, then `{pixi} record \"<task>\" {name} <episodes> true`. "
+                           "Or choose another name.")
 
 
 def upload_stamp(name: str, root: Path = DATASETS) -> None:

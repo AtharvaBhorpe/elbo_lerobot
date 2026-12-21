@@ -585,8 +585,67 @@ def test_a_calibration_ended_by_a_signal_may_not_have_restored(pipeline, stage):
     pipeline.run_fake(stage, child=["sh", "-c", "kill -TERM $$"])
     pipeline.wait_idle()
     assert pipeline.wait_for_log(f"{stage} ended with exit code -15: the restore of the previous calibration may not have completed "
-                                 "(the calibrator's lines above say \"restored and verified\" if it did)", timeout=0)
+                                 "(if the calibrator's lines above say \"restored and verified\", it did). Before anything else, ",
+                                 timeout=0)
     assert pipeline.wait_for_log(RESTORE_ADVICE[stage], timeout=0)
+
+
+def levels_of(pipeline, monkeypatch):
+    """The level of every line the pipeline logs from here on, by its text."""
+    levels, say = {}, pipeline.pipeline.say
+    monkeypatch.setattr(pipeline.pipeline, "say", lambda text, level=None, **kw: (levels.update({text: level}), say(text, level, **kw)
+                                                                                    if level is not None else say(text))[1])
+    return levels
+
+
+@pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
+def test_a_calibration_stopped_with_ctrl_c_is_a_warning_that_points_to_the_calibrators_lines(pipeline, ui, monkeypatch, stage):
+    """pixi reports the calibrator's 130 (restore verified, or nothing written) as SIGINT; an unverified restore exits 4."""
+    levels = levels_of(pipeline, monkeypatch)
+    pipeline.run_fake(stage, child=["sh", "-c", "kill -INT $$"])
+    pipeline.wait_idle()
+    line = next(text for text in levels if text.startswith(f"{stage} ended"))
+    assert line.startswith(f"{stage} ended with exit code -2: the calibration was stopped. The calibrator's lines above say whether "
+                           "the previous values are back. If they do not, ")
+    assert RESTORE_ADVICE[stage] in line and "Before anything else" not in line and levels[line] == ui.LogLevel.Warning
+
+
+@pytest.mark.parametrize("ending", ["kill -TERM $$", "kill -INT $$", "exit 4"])
+@pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
+def test_a_calibration_that_lost_its_record_gives_no_restore_advice(pipeline, ui, backups, stage, ending):
+    """The record goes only after the commit: the motors hold the new values, so no restore happened and no check applies."""
+    record = ui.ARMS[ui.CALIBRATES[stage]][1]
+    pipeline.run_fake(stage, child=["sh", "-c", f"rm '{record}'; {ending}"])
+    pipeline.wait_idle()
+    assert backups == [] and pipeline.wait_for_log(f"calibrate the {ui.CALIBRATES[stage]} again", timeout=0)
+    assert not any("restore" in line or "check-arm" in line or "Align leader" in line for line in pipeline.lines)
+
+
+def test_a_calibration_that_committed_and_then_ended_by_a_signal_is_backed_up_without_restore_advice(pipeline, ui, backups):
+    child = recalibrates(ui, "calibrate-follower")
+    pipeline.run_fake("calibrate-follower", child=[*child[:2], child[2].replace("exit 0", "kill -TERM $$")])
+    pipeline.wait_idle()
+    assert len(backups) == 1 and pipeline.wait_for_log("press Align leader", timeout=0)
+    assert not any("restore" in line or "check-arm" in line for line in pipeline.lines)
+
+
+def test_an_alignment_ended_by_a_signal_says_to_align_again_before_teleoperating(pipeline):
+    pipeline.run_fake("align-leader", child=["sh", "-c", "kill -TERM $$"])
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log("align-leader ended with exit code -15: the leader may be half written. "
+                                 "Press Align leader again before you teleoperate.", timeout=0)
+
+
+def test_a_stage_whose_child_never_starts_its_program_is_killed_and_reported(pipeline, ui, monkeypatch):
+    """The wait for the exec runs on the main loop: it must end, and leave no child or descriptor behind."""
+    monkeypatch.setattr(ui, "EXEC_WAIT", 0.3)
+    monkeypatch.setattr(ui, "command", lambda stage, values: ["true"])
+    monkeypatch.setattr(ui.os, "execvp", lambda *args: time.sleep(60))  # the forked child hangs before its exec
+    before = len(os.listdir("/proc/self/fd"))
+    with pytest.raises(RuntimeError, match="had not started its program after 0.3 s, so it was killed"):
+        pipeline.pipeline.run("train", {})
+    assert pipeline.pid is None and pipeline.terminal is None and pipeline.stage is None
+    assert len(os.listdir("/proc/self/fd")) == before
 
 
 @pytest.mark.parametrize("stage", ["calibrate-follower", "calibrate-leader"])
@@ -597,7 +656,8 @@ def test_a_record_missing_after_a_calibration_is_named_with_the_old_one(pipeline
     pipeline.wait_idle()
     assert backups == []
     assert pipeline.wait_for_log(f"{record} is missing or cannot be read: the calibrator was stopped while it replaced it. "
-                                 f"The old one is {record.stem}.<time>.previous.json in {record.parent}", timeout=0)
+                                 f"The old one is {record.stem}.<time>.previous.json in {record.parent}. The motors may hold the "
+                                 f"values just written, which no record describes: calibrate the {ui.CALIBRATES[stage]} again.", timeout=0)
     assert not any("Align leader" in line or "backed up" in line for line in pipeline.lines)
 
 
