@@ -63,6 +63,7 @@ Set your devices in `local.env`. Git does not track this file. `local.env.exampl
 > [!WARNING]
 > Check which board is the follower before anything moves:
 > run `pixi run check-arm follower`, move one joint of the follower by hand, run it again. The number must change.
+> If the Foxglove server runs, stop it first (section 1): it holds the arms' ports.
 > If it does not, swap the two ports in `local.env`.
 
 > [!WARNING]
@@ -76,7 +77,7 @@ Set your devices in `local.env`. Git does not track this file. `local.env.exampl
 - `rustypot == 1.16.0`: the motor layer, the version the Elbo calibrator was tested with and the lowest it accepts (LeRobot 0.7.1 allows 1.13.1 up to, not including, 2); the same on linux-64 and on the Pi's linux-aarch64.
 - `huggingface-hub == 1.33.0` and `datasets == 5.2.0`: pinned so that the Pi and the laptop read and write the same dataset format: the Pi records and uploads while a laptop downloads and trains. They are the newest LeRobot 0.7.1 allows on both platforms: huggingface-hub 2 is excluded by `diffusers`, which the `diffusion` extra brings.
 
-`foxglove-sdk` (the twin) is bounded by LeRobot too: 0.7.1 allows up to 0.32. The lock holds 0.25.3, the version the twin and the Foxglove layout were used with. Two task flags also depend on LeRobot: `record` passes `--dataset.no_stamp=true` (without it LeRobot appends the date and time to a new dataset's name, and the upload misses `$HF_USER/<name>`), and `train` and `train-resume` pass `--trackio.push_to_hub=false` (see section 4).
+`foxglove-sdk` (the twin) is bounded by LeRobot too: 0.7.1 allows up to 0.32. The lock holds 0.25.3, the version the twin and the Foxglove layout were used with. Two task flags also depend on LeRobot: `record` passes `--dataset.no_stamp=true` (without it LeRobot appends the date and time to a new dataset's name, and the upload misses `$HF_USER/<name>`; so the task first refuses a new recording under a name Hugging Face already has, see section 4), and `train` and `train-resume` pass `--trackio.push_to_hub=false` (see section 4).
 
 ## Use the arm from a laptop
 
@@ -106,6 +107,8 @@ Datasets go from the robot computer to Hugging Face, and the laptop trains from 
 Both arms use the Elbo calibrator (from `elbo-description`, on the same LeRobot 0.7.1 as everything else). You move each joint by hand to both stops.
 It switches torque off, so support the arm. It rewrites the motors' stored zero and limits and asks before it does.
 
+On the robot computer, the Foxglove server holds both arms' ports while it is idle. The Recalibrate and Align leader buttons (section 2) work while the server runs. Before you run `check-arm` or a calibrate task from a terminal, stop the server with `systemctl --user stop elbo-ui`. Start it again with `systemctl --user start elbo-ui` when you are done. On one computer that runs `pixi run ui` itself, stop `ui` instead.
+
 ```bash
 pixi run calibrate-follower
 ```
@@ -119,16 +122,18 @@ pixi run calibrate-leader
 - Calibrate the follower first. After calibrating the follower again, run `pixi run align-leader` (the Foxglove log says so after Recalibrate follower: press Align leader).
 - Old datasets and policies do not fit a follower that was calibrated again.
 - After calibrating from a terminal, run `pixi run backup-calibration` (needs `ELBO_SET`). Only a calibration from the Foxglove buttons is backed up by itself, and `restore-calibration` refuses to overwrite a calibration that differs from the backup. A backup takes the whole calibration folder, so it also keeps the calibrator's `*.servo-before.json` files: the values the motors held before each calibration run, saved before its first write, to recover from.
-- If a calibration fails, the calibrator writes the previous values back and says per joint whether they hold. Exit code 4 means the restore did not complete, or a joint's memory lock was found closed (its values may not survive a power cycle): its lines name the joints. Fix the cause (cable, power), then run `pixi run check-arm follower`, which runs the calibrator's read-only check for a follower that has a record: it compares the calibration stored in each motor with the record and shows alarms, and writes nothing.
+- If a calibration fails, the calibrator writes the previous values back and says per joint whether they hold. Exit code 4 means the restore did not complete, or a joint's memory lock was found closed (its values may not survive a power cycle): its lines name the joints. Fix the cause (cable, power). Then stop the server and run `pixi run check-arm follower`. For a leader, press Align leader instead: it writes the leader's calibration again from its record. `check-arm follower` runs the calibrator's read-only check for a follower that has a record: it compares the calibration stored in each motor with the record and shows alarms, and writes nothing.
 
 The first calibration after the move to LeRobot 0.7.1 (the calibrator has only run against simulated servos on it), on the follower, in this order:
 
-1. `pixi run check-arm follower`: the motors must hold the record (exit code 0).
-2. `pixi run calibrate-follower --joint gripper`, and decline at the end (anything but `WRITE_CALIBRATION`): it must say the previous calibration was restored and verified.
-3. `pixi run calibrate-follower --joint gripper` again, and accept.
-4. Switch the arm's power off and on, then `pixi run check-arm follower` again: the motors must hold the new record.
+1. Stop the server: `systemctl --user stop elbo-ui`. The steps below open the follower's port, and the server holds it.
+2. `pixi run check-arm follower`: the motors must hold the record (exit code 0).
+3. `pixi run calibrate-follower --joint gripper`, and decline at the end (anything but `WRITE_CALIBRATION`): it must say the previous calibration was restored and verified.
+4. `pixi run calibrate-follower --joint gripper` again, and accept.
+5. Switch the arm's power off and on, then `pixi run check-arm follower` again: the motors must hold the new record.
+6. Start the server: `systemctl --user start elbo-ui`.
 
-Then align the leader and back up, as after every calibration from a terminal.
+Then press Align leader and run `pixi run backup-calibration`, as after every calibration from a terminal.
 
 ## 2. Foxglove: the twin and the buttons
 
@@ -149,8 +154,8 @@ The second command opens the layout **Elbo twin** from your Foxglove account on 
 - **Buttons** run the same tasks as sections 3 and 4: Teleoperate, and one tab each for Record, Replay, Train and Rollout. Edit the request beside a button first (dataset name, task text, episodes, policy). The server checks what you type: the dataset name takes letters, digits, `_`, `-` and `.`, and starts with a letter or digit; the task text takes letters, digits, spaces and `. , - _` (up to 200 characters); numbers must be in a sensible range.
 - **Train** only works on a computer that has the `train` task (the `default` environment). On the robot computer it is refused; train on the laptop from a terminal (section 4).
 - **Rollout** needs the laptop's policy server: run `serve-policy` there and paste the request it prints beside the button (section 4).
-- **Recalibrate follower / leader** need `RECALIBRATE` typed between the quotes of the request, because the old calibration stops fitting datasets and policies. The calibrator's questions appear in the log; type the answer beside the Answer button and press it (only during a recalibration; printable text, up to 100 characters). When the arm's record has changed at the end, the new calibration is backed up to the private calibration repository, also when the calibrator wrote it and then failed to switch the torque off (exit code 1). Exit code 4: the log says the restore of the previous calibration did not complete; the calibrator's lines above it name the joints.
-- **One stage at a time.** Another start is refused with "Press Stop first", from any laptop, and any connected laptop may press Stop. Stop ends the running stage; the server writes nothing to a motor, but the stage's own end may. Ending Teleoperate or Record with Stop lets the follower go slack (those stages switch its torque off when they end): support it first. After Rollout or Replay it holds until Release. If the stage does not end, press Stop once more after 2 seconds: it sends SIGTERM, and the time after that it kills the stage. While recording, the first Stop finishes and saves the dataset (the next one interrupts it), and Next episode / Redo episode do what the arrow keys do in a terminal.
+- **Recalibrate follower / leader** need `RECALIBRATE` typed between the quotes of the request, because the old calibration stops fitting datasets and policies. The calibrator's questions appear in the log; type the answer beside the Answer button and press it (only during a recalibration; printable text, up to 100 characters). When the arm's record has changed at the end, the new calibration is backed up to the private calibration repository, also when the calibrator wrote it and then failed to switch the torque off (exit code 1). If the calibrator ends with exit code 4, or Stop ends it with a signal, the log says that the restore of the previous calibration did not complete or may not have completed. The calibrator's lines above it name the joints. The log also says what to do: for the follower, stop the server and run `pixi run check-arm follower`; for the leader, press Align leader.
+- **One stage at a time.** Another start is refused with "Press Stop first", from any laptop, and any connected laptop may press Stop. Stop ends the running stage; the server writes nothing to a motor, but the stage's own end may. Ending Teleoperate or Record with Stop lets the follower go slack (those stages switch its torque off when they end): support it first. After Rollout or Replay it holds until Release. If the stage does not end, press Stop once more after 2 seconds: it sends SIGTERM, and the time after that it kills the stage. During a recalibration, wait 15 seconds: after Stop the calibrator puts the previous calibration back, and a harder stop can cut that short. While recording, the first Stop finishes and saves the dataset (the next one interrupts it), and Next episode / Redo episode do what the arrow keys do in a terminal.
 - **When a stage ends,** what the follower does depends on the stage. Teleoperate and Record switch its motors off, so it goes slack: support it before pressing Stop, and before the last episode of a recording ends. Replay and Rollout leave it powered at its last pose. After every stage that used the arms the server reads the follower's torque (nothing is written): any motor still on, for example after a stage that crashed or was killed, or a follower that does not answer, and the status says `holding`.
 - **Release** is the only button that lets a holding follower go slack, and it works only while the status says `holding` and no stage runs. Support the follower first, then press it. Nothing else starts while the follower is holding. If Release fails because the motors have no power or the port cannot be opened, the log says so and the follower is still counted as holding until the server can read it.
 - **Record continues** a dataset that already exists, here or on Hugging Face, unless it was recorded with another video codec.
@@ -206,7 +211,7 @@ pixi run -e desk train cube_to_bin act
 pixi run -e desk serve-policy cube_to_bin act
 ```
 
-- **Datasets:** `record` writes `datasets/<name>` on the robot computer and uploads it to `$HF_USER/<name>` (log in once with `pixi run -e robot hf auth login`; `HF_USER` is set in `local.env`). A dataset also carries a stamp of the calibration it was recorded with. If the upload fails, the recording stays and the status says it is not uploaded. `pixi run -e robot free-space <name>` deletes the local copy, and only if it is fully uploaded, calibration stamp included (a stamp Hugging Face lacks is uploaded first). When a recording ends, by its episode count or by Stop, the follower goes slack. `replay` and a continued `record` download the dataset again when it is not there. A dataset recorded with another video codec is not continued. `replay` and `rollout` warn when the calibration has changed since the dataset was recorded; they still start.
+- **Datasets:** `record` writes `datasets/<name>` on the robot computer and uploads it to `$HF_USER/<name>` (log in once with `pixi run -e robot hf auth login`; `HF_USER` is set in `local.env`). A dataset also carries a stamp of the calibration it was recorded with. If the upload fails, the recording stays and the status says it is not uploaded. `pixi run -e robot free-space <name>` deletes the local copy, and only if it is fully uploaded, calibration stamp included (a stamp Hugging Face lacks is uploaded first). When a recording ends, by its episode count or by Stop, the follower goes slack. `replay` and a continued `record` download the dataset again when it is not there. A new recording (`resume` false) under a name that Hugging Face already has is refused, because LeRobot would upload over that dataset. It is also refused when Hugging Face cannot be reached. To add episodes to that dataset, press Record in Foxglove (it downloads the dataset first), or download it with `hf download $HF_USER/<name> --repo-type dataset --local-dir datasets/<name>` and record with `resume` true. A dataset recorded with another video codec is not continued. `replay` and `rollout` warn when the calibration has changed since the dataset was recorded; they still start.
 - **Train** reads the dataset from Hugging Face; checkpoints go to `outputs/train/<policy>_<name>`. It also takes `diffusion` and `smolvla`. `pixi run -e desk train-dashboard` shows the training curves.
 - **Training curves stay on the laptop.** LeRobot 0.7.1 tracks every run with Trackio and would sync it to a Hugging Face Space of the logged-in account; `train` and `train-resume` pass `--trackio.push_to_hub=false`, so runs stay in Trackio's local database. To put the project on a private Space afterwards (logged in with `pixi run -e desk hf auth login`): `pixi run -e desk trackio sync --project elbo_lerobot --space-id <your account>/elbo-trackio --private`. To sync every run while it trains, change `--trackio.push_to_hub=false` to `true` in both tasks in `pixi.toml`; without `--trackio.space_id` LeRobot then uses the private Space `<your account>/lerobot-trackio`.
 - **Roll out through the policy server.** `serve-policy <name> [policy] [checkpoint]` (policy `act` or `smolvla`, checkpoint `last` by default) listens on the laptop's Tailscale address and prints a request. Paste it beside the Rollout button in Foxglove. The robot computer runs the control loop and asks the laptop for actions. SmolVLA needs the task text: the instruction the dataset was recorded with. Diffusion cannot be rolled out through the policy server. A policy can move a joint at most 5 degrees per step, whatever it asks for.
@@ -231,7 +236,7 @@ Not tested yet:
 - The calibrator on LeRobot 0.7.1 with the arm: its read-only check, a declined and an accepted calibration, and the restore (see section 1 for the order).
 - Every stage with the arm plugged into the Raspberry Pi: teleoperate, record at 30 frames per second, replay, rollout and recalibrate.
 - The service at boot, and `update`.
-- Uploading to and downloading from Hugging Face.
+- Uploading to and downloading from Hugging Face, and the refusal of a new recording under a name Hugging Face already has.
 - The policy server with a real checkpoint (ACT and SmolVLA), and training with LeRobot 0.7.1 (runs kept local by Trackio).
 - The hold when the laptop or Wi-Fi is lost during a rollout, the hold after a replay, and the Release button.
 - Stop's SIGTERM and kill, the torque read after a stage that crashed, and stopping the service during a recording.
