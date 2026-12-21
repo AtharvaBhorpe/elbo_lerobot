@@ -1591,7 +1591,9 @@ def test_the_record_command_is_one_the_installed_lerobot_accepts_and_keeps_the_d
     line = jinja2.Template(_task("record")).render(values).replace("\\\n", " ")
     line = line.replace("$ELBO_FOLLOWER_PORT", "/dev/null").replace("$ELBO_LEADER_PORT", "/dev/null").replace("$HF_USER", "someone").replace(
         "$ELBO_CAMERAS", "{wrist: {type: opencv, index_or_path: /dev/null, width: 640, height: 480, fps: 30, fourcc: MJPG}}")
-    program, *args = shlex.split(line)
+    check, record = line.split(" && ")
+    assert shlex.split(check) == ["python", "scripts/datasets_hub.py", "check-new", "cube", "false"]  # never over a Hub dataset
+    program, *args = shlex.split(record)
     config = draccus.parse(RecordConfig, args=args)
     assert program == "lerobot-record" and config.robot.type == "elbo_follower" and config.teleop.type == "elbo_leader"
     assert config.dataset.rgb_encoder.vcodec == "h264" and config.dataset.push_to_hub is True

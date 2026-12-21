@@ -167,7 +167,8 @@ args = [
   { arg = "private", default = "false" },  # a private dataset repository
 ]
 depends-on = ["_follower-calibration", "_camera-setup"]
-cmd = """lerobot-record \
+# LeRobot refuses a new recording only over a local folder; after free-space it would upload over the Hub's copy.
+cmd = """python scripts/datasets_hub.py check-new {{ name }} {{ resume }} && lerobot-record \
   --robot.type=elbo_follower --robot.port=$ELBO_FOLLOWER_PORT --robot.id=follower --robot.calibration_dir=.calibration \
   "--robot.cameras=$ELBO_CAMERAS" \
   --teleop.type=elbo_leader --teleop.port=$ELBO_LEADER_PORT --teleop.id=leader --teleop.calibration_dir=$ELBO_CALIBRATION_DIR \

@@ -364,3 +364,25 @@ def test_a_damaged_hub_stamp_is_none(monkeypatch):
 
     monkeypatch.setattr(datasets_hub, "hf_hub_download", fake_download)
     assert datasets_hub.hub_calibration("cube") is None
+
+
+def test_a_new_recording_under_a_name_the_hub_has_is_refused(monkeypatch):
+    """LeRobot would upload the new episodes over the Hub's (after free-space, nothing here says the dataset exists)."""
+    with pytest.raises(RuntimeError, match=r"someone/cube is already on Hugging Face.*press Record in Foxglove.*hf download someone/cube "
+                                           r"--repo-type dataset --local-dir datasets/cube.*resume"):
+        datasets_hub.check_new("cube", "false")
+
+
+def test_a_new_recording_under_a_new_name_and_a_continued_one_go_ahead(monkeypatch):
+    datasets_hub.check_new("cube", "true")  # continuing: the Hub is not asked
+    monkeypatch.setattr(datasets_hub, "repo_exists", lambda repo, repo_type: False)
+    datasets_hub.check_new("cube", "false")
+
+
+def test_a_new_recording_is_refused_when_the_hub_cannot_be_reached(monkeypatch):
+    def offline(repo, repo_type):
+        raise OSError("no network")
+
+    monkeypatch.setattr(datasets_hub, "repo_exists", offline)
+    with pytest.raises(RuntimeError, match="could not be reached.*nothing was recorded.*no network"):
+        datasets_hub.check_new("cube", "false")

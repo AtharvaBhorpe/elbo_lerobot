@@ -4,6 +4,7 @@ Imports no LeRobot, so it works in every pixi environment. A dataset's name is a
 checks it before it touches anything.
 
 Usage: python scripts/datasets_hub.py free <name>
+       python scripts/datasets_hub.py check-new <name> <resume>   (the record task, before LeRobot starts)
 """
 
 import json
@@ -152,16 +153,35 @@ def read_hub_stamp(name: str) -> str | None:
         raise RuntimeError(f"Hugging Face could not be reached to read the calibration stamp of {name}; nothing was deleted ({error}).") from error
 
 
+def check_new(name: str, resume: str) -> None:
+    """Refuse a new recording (resume not "true") under a name Hugging Face already has: LeRobot would upload over it.
+    A lookup that fails is not taken for "not there": it refuses too."""
+    if resume.lower() == "true":
+        return
+    repo = repo_id(name)
+    try:
+        exists = repo_exists(repo, repo_type="dataset")
+    except Exception as error:
+        raise RuntimeError(f"Hugging Face could not be reached to check that {repo} does not exist yet; nothing was recorded ({error}).") from error
+    if exists:
+        raise RuntimeError(f"{repo} is already on Hugging Face: a new recording would upload over it. Continue it instead: press Record "
+                           f"in Foxglove with this name (it downloads the dataset first), or run `hf download {repo} --repo-type dataset "
+                           f"--local-dir datasets/{name}` and record with resume=true. Or choose another name.")
+
+
 def upload_stamp(name: str, root: Path = DATASETS) -> None:
     """Add the calibration stamp to the dataset's repository (LeRobot uploaded the dataset before the stamp existed)."""
     upload_file(path_or_fileobj=root / name / STAMP, path_in_repo=STAMP, repo_id=repo_id(name), repo_type="dataset")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] != "free":
+    if sys.argv[1:2] not in (["free"], ["check-new"]) or len(sys.argv) != {"free": 3, "check-new": 4}[sys.argv[1]]:
         sys.exit(__doc__)
     try:
-        free(sys.argv[2])
+        if sys.argv[1] == "check-new":
+            check_new(*sys.argv[2:])
+        else:
+            free(sys.argv[2])
+            print(f"Deleted datasets/{sys.argv[2]}; it is on Hugging Face.")
     except (RuntimeError, ValueError) as error:
         sys.exit(str(error))
-    print(f"Deleted datasets/{sys.argv[2]}; it is on Hugging Face.")
