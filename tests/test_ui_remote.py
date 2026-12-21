@@ -614,6 +614,7 @@ def test_a_first_calibration_that_saved_nothing_says_so_and_names_the_servo_valu
     record = ui.ARMS["follower"][1]
     record.unlink()  # a new arm: no record before the stage
     before = record.parent / f"{record.stem}.20261221T100000Z.servo-before.json"
+    (record.parent / f"{record.stem}.20991231T000000Z.servo-before.json").write_text("{}")  # an earlier run's file is not named
     pipeline.run_fake("calibrate-follower", child=["sh", "-c", f"echo '{{}}' > '{before}'; kill -TERM $$"])
     pipeline.wait_idle()
     assert pipeline.wait_for_log(f"No follower calibration was saved: calibrate the follower again before you use it. "

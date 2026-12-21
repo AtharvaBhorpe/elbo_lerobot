@@ -126,6 +126,12 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 METRIC = re.compile(r"(?<!\S)(\w+):([0-9.e+-]+)([KMB]?)(?=\s|$)")
 
 
+def servo_before(arm: str) -> list[Path]:
+    """The files the calibrator saved the arm's servo values to before it wrote, oldest first (their names carry the time)."""
+    path = ARMS[arm][1]
+    return sorted(path.parent.glob(f"{path.stem}.*.servo-before.json"))
+
+
 def record_id(arm: str) -> str | None:
     """The identity of an arm's calibrator record, or None when there is none that can be read."""
     try:
@@ -278,6 +284,7 @@ class Pipeline:
         self.stop_steps, self.signalled_at = 0, 0.0  # how far Stop has gone with the running stage, and when it last did
         self.backing_up = False  # the calibration stage has ended; its backup is running
         self.record_before = None  # a calibrate stage's arm record identity when the stage started
+        self.kept_before = []  # the calibrator's servo-before files that were there when a calibrate stage started
         self.network = ""  # the name of a dataset while it is looked for or downloaded before a stage, or its stamp is uploaded after one
         self.network_refusal = ""
         self.version = versions(Path(__file__).parents[1])
@@ -526,6 +533,7 @@ class Pipeline:
         self.say(f"$ {' '.join(argv)}")
         self.replaying = (values.get("name"), values.get("episode"))  # for play_recorded
         self.record_before = record_id(CALIBRATES[stage]) if stage in CALIBRATES else None
+        self.kept_before = servo_before(CALIBRATES[stage]) if stage in CALIBRATES else []
         execed, exec_done = os.pipe()  # close-on-exec: the child's copy closes when it execs or exits
         started, pid = False, None
         try:
@@ -655,10 +663,10 @@ class Pipeline:
                          f"The old one is {path.stem}.<time>.previous.json in {path.parent}. The motors may hold the values "
                          f"just written, which no record describes: calibrate the {arm} again.", LogLevel.Error)
             if stage in CALIBRATES and record is None and self.record_before is None and code:  # a first calibration
-                arm, path = CALIBRATES[stage], ARMS[CALIBRATES[stage]][1]
-                kept = [p for p in path.parent.glob(f"{path.stem}.*.servo-before.json") if p.stat().st_mtime >= self.started]
+                arm = CALIBRATES[stage]
+                kept = [p for p in servo_before(arm) if p not in self.kept_before]  # by name: file times lag the clock
                 self.say(f"No {arm} calibration was saved: calibrate the {arm} again before you use it."
-                         + (f" {kept[0]} holds the servos' values from before the run." if kept else ""), LogLevel.Error)
+                         + (f" {kept[-1]} holds the servos' values from before the run." if kept else ""), LogLevel.Error)
             if stage == "calibrate-leader" and recalibrated and code:  # the calibrator committed; the alignment after it may not have
                 self.say("The leader may not be aligned to the follower: press Align leader before you teleoperate.", LogLevel.Warning)
             if stage == "calibrate-follower" and recalibrated:
