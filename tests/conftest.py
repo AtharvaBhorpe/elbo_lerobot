@@ -132,6 +132,7 @@ def pipeline(ui, fake_bus, monkeypatch, tmp_path):
     monkeypatch.setattr(ui, "is_pushed", lambda name: False)  # no test asks the Hub
     monkeypatch.setattr(ui, "hub_calibration", lambda name: None)
     monkeypatch.delenv("ELBO_SET", raising=False)  # a calibrate stage in a test must not back up into the developer's repository
+    monkeypatch.setenv("PIXI_ENVIRONMENT_NAME", "robot")  # the server's environment on the robot computer
     handle = PipelineHandle(ui, ui.Pipeline(), monkeypatch)
     handle.server_options = server_options
     handle.startup_calls = list(fake_bus.call_args)  # the look at the follower's torque; a test then sees only the calls it causes

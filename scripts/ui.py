@@ -59,8 +59,11 @@ ESCALATE_AFTER = 2.0  # seconds after one stop signal before another Stop sends 
 RESTORE_WAIT = 15.0  # the same after Stop's Ctrl-C to a calibration: its restore of the previous calibration takes 5 to 10 s on a dead bus
 # What to do when a calibration's restore may not have completed. The leader's motors cannot be compared with its record
 # (align-leader moved their range), but Align leader writes its whole calibration again from that record.
+# The calibrator's line for a verified restore; its partial form (beside RESTORE lines) names fewer joints and stops after them.
+RESTORED = ("they are only if it printed \"Previous calibration restored and verified on <joints>. The servos' values from before "
+            "this run are saved in <file>.\"")
 RESTORE_CHECK = {"follower": "stop this server (on the robot computer: systemctl --user stop elbo-ui) "
-                             "and run `pixi run check-arm follower`: it compares the motors with the record.",
+                             "and run `pixi run -e {environment} check-arm follower`: it compares the motors with the record.",
                  "leader": "press Align leader: it writes the leader's calibration again from its record."}
 EXEC_WAIT = 5.0  # seconds a new stage's child may take to exec before it is killed and the stage counts as not started
 NEEDS_ACCOUNT = {"record", "replay", "rollout", "train"}  # stages whose task names $HF_USER
@@ -524,9 +527,10 @@ class Pipeline:
         self.replaying = (values.get("name"), values.get("episode"))  # for play_recorded
         self.record_before = record_id(CALIBRATES[stage]) if stage in CALIBRATES else None
         execed, exec_done = os.pipe()  # close-on-exec: the child's copy closes when it execs or exits
-        started = False
+        started, pid = False, None
         try:
-            self.pid, self.terminal = pty.fork()
+            pid, self.terminal = pty.fork()
+            self.pid = pid
             if self.pid == 0:  # the child: it becomes the stage or exits, never goes on as a copy of this server
                 try:
                     os.execvp(argv[0], argv)
@@ -545,9 +549,9 @@ class Pipeline:
             os.close(execed)
             if exec_done is not None:
                 os.close(exec_done)
-            if not started and self.pid:  # it had not exec'd, so it ran nothing; no stage may run on without this server
-                os.kill(self.pid, signal.SIGKILL)
-                os.waitpid(self.pid, 0)
+            if not started and pid:  # it had not exec'd, so it ran nothing; no stage may run on without this server
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
                 os.close(self.terminal)
                 self.pid = self.terminal = None
         os.set_blocking(self.terminal, False)  # see to_stage and read_output
@@ -630,17 +634,16 @@ class Pipeline:
             note, level = "", LogLevel.Error if code else LogLevel.Info
             # A restore happened only if the calibrator did not commit: the record is there and the same as before.
             if stage in CALIBRATES and record is not None and record == self.record_before:
-                check = RESTORE_CHECK[CALIBRATES[stage]]
+                check = RESTORE_CHECK[CALIBRATES[stage]].format(environment=os.environ.get("PIXI_ENVIRONMENT_NAME", "robot"))
                 if exit_code == 4:
                     note = ": the restore of the previous calibration did not complete; the calibrator's lines above name the joints. "
                     note += f"Before anything else, {check}"
                 elif exit_code == -2:  # pixi turns the calibrator's 130 (Ctrl-C, restore verified or nothing written) into SIGINT
-                    note = (": the calibration was stopped. The calibrator's lines above say whether the previous values are back. "
-                            f"If they do not, {check}")
+                    note = (": the calibration was stopped. The calibrator's lines above say whether the previous values are back "
+                            f"({RESTORED}). If they are not, {check}")
                     level = LogLevel.Warning
                 elif exit_code < 0:  # Stop's SIGTERM or kill: the restore may have been cut short
-                    note = (": the restore of the previous calibration may not have completed (if the calibrator's lines above "
-                            f"say \"restored and verified\", it did). Before anything else, {check}")
+                    note = (f": the restore of the previous calibration may not have completed ({RESTORED}). Before anything else, {check}")
             elif stage == "align-leader" and exit_code < 0:
                 note = ": the leader may be half written. Press Align leader again before you teleoperate."
             self.say(f"{stage} ended" + (f" with exit code {exit_code}{note}" if code else ""), level)
@@ -651,6 +654,13 @@ class Pipeline:
                 self.say(f"{path} is missing or cannot be read: the calibrator was stopped while it replaced it. "
                          f"The old one is {path.stem}.<time>.previous.json in {path.parent}. The motors may hold the values "
                          f"just written, which no record describes: calibrate the {arm} again.", LogLevel.Error)
+            if stage in CALIBRATES and record is None and self.record_before is None and code:  # a first calibration
+                arm, path = CALIBRATES[stage], ARMS[CALIBRATES[stage]][1]
+                kept = [p for p in path.parent.glob(f"{path.stem}.*.servo-before.json") if p.stat().st_mtime >= self.started]
+                self.say(f"No {arm} calibration was saved: calibrate the {arm} again before you use it."
+                         + (f" {kept[0]} holds the servos' values from before the run." if kept else ""), LogLevel.Error)
+            if stage == "calibrate-leader" and recalibrated and code:  # the calibrator committed; the alignment after it may not have
+                self.say("The leader may not be aligned to the follower: press Align leader before you teleoperate.", LogLevel.Warning)
             if stage == "calibrate-follower" and recalibrated:
                 self.say("Now press Align leader, so the leader fits the new follower calibration.")
             if recalibrated:  # last, so the status's last line says whether the backup worked

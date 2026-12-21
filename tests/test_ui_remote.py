@@ -566,7 +566,10 @@ def test_a_calibration_committed_whose_last_torque_off_failed_is_backed_up(pipel
 
 # what is true after a restore that may not have completed: the follower's record can be compared with its motors; the
 # leader's cannot (align-leader moved its range), but Align leader writes its whole calibration again from that record
-RESTORE_ADVICE = {"calibrate-follower": "systemctl --user stop elbo-ui) and run `pixi run check-arm follower`",
+# the calibrator's line for a verified restore; its partial form names fewer joints and lacks the second sentence
+RESTORED = ("they are only if it printed \"Previous calibration restored and verified on <joints>. The servos' values from before "
+            "this run are saved in <file>.\"")
+RESTORE_ADVICE = {"calibrate-follower": "systemctl --user stop elbo-ui) and run `pixi run -e robot check-arm follower`",
                   "calibrate-leader": "press Align leader: it writes the leader's calibration again from its record"}
 
 
@@ -585,9 +588,37 @@ def test_a_calibration_ended_by_a_signal_may_not_have_restored(pipeline, stage):
     pipeline.run_fake(stage, child=["sh", "-c", "kill -TERM $$"])
     pipeline.wait_idle()
     assert pipeline.wait_for_log(f"{stage} ended with exit code -15: the restore of the previous calibration may not have completed "
-                                 "(if the calibrator's lines above say \"restored and verified\", it did). Before anything else, ",
-                                 timeout=0)
+                                 f"({RESTORED}). Before anything else, ", timeout=0)
     assert pipeline.wait_for_log(RESTORE_ADVICE[stage], timeout=0)
+
+
+def test_the_check_it_advises_runs_in_the_servers_own_environment(pipeline, monkeypatch):
+    """On the Pi there is no `default` environment: the command must work as typed where the server runs."""
+    monkeypatch.setenv("PIXI_ENVIRONMENT_NAME", "default")
+    pipeline.run_fake("calibrate-follower", child=["sh", "-c", "exit 4"])
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log("run `pixi run -e default check-arm follower`", timeout=0)
+
+
+def test_a_leader_recalibration_that_committed_and_then_ended_early_says_to_align(pipeline, ui, backups, monkeypatch):
+    """calibrate-leader is the calibrator, then the alignment: the second may not have run or finished."""
+    levels = levels_of(pipeline, monkeypatch)
+    child = recalibrates(ui, "calibrate-leader")
+    pipeline.run_fake("calibrate-leader", child=[*child[:2], child[2].replace("exit 0", "kill -TERM $$")])
+    pipeline.wait_idle()
+    line = "The leader may not be aligned to the follower: press Align leader before you teleoperate."
+    assert levels.get(line) == ui.LogLevel.Warning and len(backups) == 1
+
+
+def test_a_first_calibration_that_saved_nothing_says_so_and_names_the_servo_values_it_kept(pipeline, ui, backups):
+    record = ui.ARMS["follower"][1]
+    record.unlink()  # a new arm: no record before the stage
+    before = record.parent / f"{record.stem}.20261221T100000Z.servo-before.json"
+    pipeline.run_fake("calibrate-follower", child=["sh", "-c", f"echo '{{}}' > '{before}'; kill -TERM $$"])
+    pipeline.wait_idle()
+    assert pipeline.wait_for_log(f"No follower calibration was saved: calibrate the follower again before you use it. "
+                                 f"{before} holds the servos' values from before the run.", timeout=0)
+    assert backups == [] and not any("restore" in line or "check-arm" in line for line in pipeline.lines)
 
 
 def levels_of(pipeline, monkeypatch):
@@ -606,7 +637,7 @@ def test_a_calibration_stopped_with_ctrl_c_is_a_warning_that_points_to_the_calib
     pipeline.wait_idle()
     line = next(text for text in levels if text.startswith(f"{stage} ended"))
     assert line.startswith(f"{stage} ended with exit code -2: the calibration was stopped. The calibrator's lines above say whether "
-                           "the previous values are back. If they do not, ")
+                           f"the previous values are back ({RESTORED}). If they are not, ")
     assert RESTORE_ADVICE[stage] in line and "Before anything else" not in line and levels[line] == ui.LogLevel.Warning
 
 
