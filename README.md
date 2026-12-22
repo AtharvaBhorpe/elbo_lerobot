@@ -235,6 +235,20 @@ pixi run teleoperate-cameras
 
 The follower's position gain is 32, the servo's factory value, set in `plugin/lerobot_robot_elbo/elbo.py`. If the follower buzzes, lower the gain there. LeRobot's own default is 16.
 
+### Self-collision guard
+
+Within its joint limits, Elbo can hit itself. For example, with the other joints at zero, the gripper reaches the turret at about 84 degrees of elbow. The follower checks every goal against the CAD shapes before it sends the goal to the motors. This applies to teleoperate, record, replay and rollout. The code is in `plugin/lerobot_robot_elbo/guard.py`.
+
+If a goal would make the arm touch itself, the follower stops at the last clear pose and the log shows `Self-collision guard: the follower waits`. To continue, move the leader back out of that pose.
+
+> [!WARNING]
+> The guard does not know the table, the cables or any object near the arm. It also does not check the gripper's own parts or two links that share a joint.
+> It checks the straight way from one goal to the next. After a large jump, the joints do not arrive together, and the arm can leave that way. Put both arms in the same pose before you start.
+
+- The guard needs the follower's calibration record (`calibration/elbo_tool/elbo.json`). Without the record, the follower does not connect.
+- The guard uses the hard jaws in the `elbo-description` model. If you fit another gripper, change the model first.
+- A recording saves the leader's action, not the goal that the guard sent. Do not keep an episode in which the guard stopped the follower.
+
 ## 4. Record, train, roll out
 
 Record runs on the robot computer. Train and the policy server run on the laptop. Datasets are on Hugging Face under `$HF_USER/<name>`.
@@ -283,6 +297,7 @@ Run so far:
 
 Not tested yet:
 
+- The self-collision guard on a real arm, and its speed on the Raspberry Pi. On a laptop, it left all 2693 commands of two recordings unchanged and took 0.3 ms per command.
 - The calibrator on LeRobot 0.7.1 with the arm: its read-only check, a declined and an accepted calibration, and the restore (see section 1 for the order).
 - Every stage with the arm plugged into the Raspberry Pi: teleoperate, record at 30 frames per second, replay, rollout and recalibrate.
 - Installing the service on the Pi, the service at boot, and `update`.

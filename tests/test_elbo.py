@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -157,6 +158,7 @@ def test_rollout_limits_reach_the_follower(tmp_path):
     config = ElboFollowerConfig(port="/dev/null", id="test", calibration_dir=tmp_path, max_relative_target=5.0, disable_torque_on_disconnect=False)
     follower = ElboFollower(config)
     follower.bus = Bus()
+    follower.guard = SimpleNamespace(limit=lambda start, goal: goal)  # tests/test_guard.py has the real one
     assert follower.send_action({f"{name}.pos": 40.0 for name in MOTOR_IDS}) == {f"{name}.pos": 5.0 for name in MOTOR_IDS}
     assert follower.bus.written == ("Goal_Position", {name: 5.0 for name in MOTOR_IDS})
     follower.disconnect()

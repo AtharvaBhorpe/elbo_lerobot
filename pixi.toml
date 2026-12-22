@@ -27,6 +27,7 @@ lerobot_robot_elbo = { path = "plugin", editable = true }  # the elbo_follower a
 rustypot = "==1.16.0"  # the motor layer, the version the ported calibrator was tested with; the same on linux-64 and linux-aarch64
 # The arm's model and meshes (the twin) and the calibrator, from the elbo repository at a pinned commit.
 elbo-description = { git = "https://github.com/AtharvaBhorpe/elbo.git", rev = "19e5a200b7d7a5e137641445b14d69ff386d1df7", subdirectory = "src/elbo_description" }
+mujoco-core = ">=4.2,<5"  # distances between the arm's parts, for the follower's self-collision guard (plugin/lerobot_robot_elbo/guard.py)
 
 [feature.gpu]
 platforms = ["linux-64"]

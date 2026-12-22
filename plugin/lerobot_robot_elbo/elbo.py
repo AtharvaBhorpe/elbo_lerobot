@@ -13,12 +13,15 @@ from lerobot.robots.config import RobotConfig
 from lerobot.robots.robot import Robot
 from lerobot.robots.so_follower.config_so_follower import SOFollowerConfig
 from lerobot.robots.so_follower.so_follower import SOFollower
+from lerobot.robots.utils import ensure_safe_goal_position
 from lerobot.teleoperators.config import TeleoperatorConfig
 from lerobot.teleoperators.so_leader.config_so_leader import SOLeaderConfig
 from lerobot.teleoperators.so_leader.so_leader import SOLeader
 from lerobot.teleoperators.teleoperator import Teleoperator
+from lerobot.utils.decorators import check_if_not_connected
 
-from .twin import FollowerTwin
+from .guard import SelfCollisionGuard
+from .twin import FollowerTwin, follower_record_path, load_record
 
 # The same names and IDs as the Elbo ROS workspace (elbo_description/calibration.py).
 MOTOR_IDS = {"joint_1": 1, "joint_2": 2, "joint_3": 3, "joint_4": 4, "joint_5": 5, "joint_6": 6, "gripper": 7}
@@ -63,12 +66,18 @@ class ElboFollower(SOFollower):
         self.bus = elbo_bus(config.port, self.calibration, config.use_degrees)
         self.cameras = make_cameras_from_configs(config.cameras)
         self.twin = None
+        self.guard = None  # set by connect; no goal is sent without it
+        self.sent = None  # the last goal
 
     def calibrate(self) -> None:
         _refuse_calibration(self, "calibrate-follower")
 
     # The Foxglove twin (twin.py): every task that uses the follower shows it, with no change to the task.
     def connect(self, calibrate: bool = True) -> None:
+        if not self.config.use_degrees:
+            raise ValueError(f"{self}: the self-collision guard needs use_degrees=true")
+        self.guard = SelfCollisionGuard(self.calibration, load_record(follower_record_path()))
+        self.sent = None
         super().connect(calibrate)
         self.twin = FollowerTwin.start(self.bus.calibration)
 
@@ -78,10 +87,22 @@ class ElboFollower(SOFollower):
             self.twin.show("follower", observation)
         return observation
 
+    # LeRobot's own send_action, with the guard between its step limit and the write: the step limit moves each
+    # joint by itself, so it can turn a clear goal into one that is not.
+    @check_if_not_connected
     def send_action(self, action):
         if self.twin:
             self.twin.show("leader", action)
-        return super().send_action(action)
+        goal = {key.removesuffix(".pos"): value for key, value in action.items() if key.endswith(".pos")}
+        limit = self.config.max_relative_target
+        if limit is not None or self.sent is None:
+            present = self.bus.sync_read("Present_Position", num_retry=self.config.num_read_retries)
+            self.sent = self.sent or present
+        if limit is not None:
+            goal = ensure_safe_goal_position({name: (value, present[name]) for name, value in goal.items()}, limit)
+        self.sent = self.guard.limit(self.sent, {**self.sent, **goal})
+        self.bus.sync_write("Goal_Position", self.sent)
+        return {f"{name}.pos": value for name, value in self.sent.items()}
 
     def disconnect(self) -> None:
         super().disconnect()
