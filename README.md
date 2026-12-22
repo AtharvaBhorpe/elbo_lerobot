@@ -293,11 +293,12 @@ Run so far:
 
 - The test suite, on a laptop in the `default`, `robot` and `desk` environments, with LeRobot 0.7.1.
 - On the Raspberry Pi 4 (Ubuntu, aarch64), on 2026-12-21, with LeRobot 0.7.1 at commit 027a476: installing the `robot` environment from the lock, importing PyTorch 2.15.0, LeRobot 0.7.1 and rustypot 1.16.0, the calibrator's help text (it shows `--check`), and the test suite (423 passed, 2 skipped).
+- The self-collision guard on the same Raspberry Pi, on 2026-12-22, at commit 37068d3, with no arm connected: the test suite (434 passed, 2 skipped), and the 2693 commands of two recordings. The guard changed none of them. It took 2.6 ms per command on average and 12.4 ms at most. While the test suite also ran, it took 3.9 ms on average and 20.0 ms at most. A command at 30 per second has 33 ms.
 - The calibrator on LeRobot 0.7.1, against simulated servos only (in the `elbo` repository). Here, its help text.
 
 Not tested yet:
 
-- The self-collision guard on a real arm, and its speed on the Raspberry Pi. On a laptop, it left all 2693 commands of two recordings unchanged and took 0.3 ms per command.
+- The self-collision guard on a real arm.
 - The calibrator on LeRobot 0.7.1 with the arm: its read-only check, a declined and an accepted calibration, and the restore (see section 1 for the order).
 - Every stage with the arm plugged into the Raspberry Pi: teleoperate, record at 30 frames per second, replay, rollout and recalibrate.
 - Installing the service on the Pi, the service at boot, and `update`.
